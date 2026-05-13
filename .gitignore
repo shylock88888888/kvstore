@@ -1,0 +1,22 @@
+# Build outputs
+bin/*
+!bin/.gitkeep
+*.o
+*.obj
+*.exe
+
+# Runtime data
+data/*
+!data/.gitkeep
+*.log
+snapshot.db
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# NtyCo build outputs
+NtyCo/libntyco.a
+NtyCo/objs/

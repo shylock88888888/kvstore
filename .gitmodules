@@ -1,0 +1,4 @@
+[submodule "NtyCo"]
+	path = NtyCo
+	url = https://github.com/wangbojing/NtyCo.git
+	ignore = dirty
