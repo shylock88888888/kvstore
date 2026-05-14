@@ -14,6 +14,8 @@ TESTCASE := $(BIN_DIR)/testcase
 COMMON_SRCS := \
 	$(SRC_DIR)/kvstore.c \
 	$(SRC_DIR)/engine.c \
+	$(SRC_DIR)/protocol.c \
+	$(SRC_DIR)/dispatcher.c \
 	$(SRC_DIR)/kvs_array.c \
 	$(SRC_DIR)/kvs_rbtree.c \
 	$(SRC_DIR)/kvs_hash.c \

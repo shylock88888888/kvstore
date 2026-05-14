@@ -8,6 +8,8 @@
 
 #include "kvstore.h"
 #include "engine.h"
+#include "protocol.h"
+#include "dispatcher.h"
 //#include "snapshot.h"
 node_role_t server_role = ROLE_MASTER;
 static const kvs_engine_t *g_default_engine = NULL;
@@ -138,473 +140,11 @@ int kvs_reset_all_state(void) {
 
 //snapshot-end
 
-const char *command[] = {
-	"SET", "GET", "DEL", "MOD", "EXIST",
-	"RSET", "RGET", "RDEL", "RMOD", "REXIST",
-	"HSET", "HGET", "HDEL", "HMOD", "HEXIST",
-	"SSET", "SGET", "SDEL", "SMOD", "SEXIST"
-};
-
-enum {
-	KVS_CMD_START = 0,
-	// array
-	KVS_CMD_SET = KVS_CMD_START,
-	KVS_CMD_GET,
-	KVS_CMD_DEL,
-	KVS_CMD_MOD,
-	KVS_CMD_EXIST,
-	// rbtree
-	KVS_CMD_RSET,
-	KVS_CMD_RGET,
-	KVS_CMD_RDEL,
-	KVS_CMD_RMOD,
-	KVS_CMD_REXIST,
-	// hash
-	KVS_CMD_HSET,
-	KVS_CMD_HGET,
-	KVS_CMD_HDEL,
-	KVS_CMD_HMOD,
-	KVS_CMD_HEXIST,
-	//skiptable
-	SKVS_CMD_SET,
-	SKVS_CMD_GET,
-	SKVS_CMD_DEL,
-	SKVS_CMD_MOD,
-	SKVS_CMD_EXIST,
-
-	KVS_CMD_COUNT,
-};
-
-
-
-const char *response[] = {
-
-};
-
-
-static int cmd_needs_value(int cmd) {
-	switch (cmd) {
-#if ENABLE_ARRAY
-	case KVS_CMD_SET:
-	case KVS_CMD_MOD:
-		return 1;
-#endif
-#if ENABLE_RBTREE
-	case KVS_CMD_RSET:
-	case KVS_CMD_RMOD:
-		return 1;
-#endif
-#if ENABLE_HASH
-	case KVS_CMD_HSET:
-	case KVS_CMD_HMOD:
-		return 1;
-#endif
-#if ENABLE_SKIPTABLE
-	case SKVS_CMD_SET:
-	case SKVS_CMD_MOD:
-		return 1;
-#endif
-	default:
-		return 0;
-	}
-}
-
-
-static int is_number_str(const char *s) {
-	if (!s || !*s) return 0;
-	while (*s) {
-		if (!isdigit((unsigned char)*s)) return 0;
-		s++;
-	}
-	return 1;
-}
-
-static int is_length_cmd(const char *cmd) {
-	if (!cmd) return 0;
-	return strcmp(cmd, "SET") == 0 || strcmp(cmd, "RSET") == 0 ||
-		   strcmp(cmd, "HSET") == 0 || strcmp(cmd, "SSET") == 0 ||
-		   strcmp(cmd, "MOD") == 0 || strcmp(cmd, "RMOD") == 0 ||
-		   strcmp(cmd, "HMOD") == 0 || strcmp(cmd, "SMOD") == 0;
-}
-
-static int is_write_cmd_token(const char *cmd) {
-	if (!cmd) return 0;
-	return strcmp(cmd, "SET") == 0 || strcmp(cmd, "DEL") == 0 ||
-		   strcmp(cmd, "MOD") == 0 || strcmp(cmd, "RSET") == 0 ||
-		   strcmp(cmd, "RDEL") == 0 || strcmp(cmd, "RMOD") == 0 ||
-		   strcmp(cmd, "HSET") == 0 || strcmp(cmd, "HDEL") == 0 ||
-		   strcmp(cmd, "HMOD") == 0 || strcmp(cmd, "SSET") == 0 ||
-		   strcmp(cmd, "SDEL") == 0 || strcmp(cmd, "SMOD") == 0;
-}
-
-static char *join_value_tokens(char **tokens, int count, int start_idx, char *buf, size_t buf_size) {
-    if (start_idx >= count || !tokens[start_idx]) return NULL;
-    buf[0] = '\0';
-    for (int i = start_idx; i < count; i++) {
-        if (i != start_idx) strncat(buf, " ", buf_size - strlen(buf) - 1);
-        strncat(buf, tokens[i], buf_size - strlen(buf) - 1);
-    }
-    return buf;
-}
-
-static void unescape_value(char *s) {
-    if (!s) return;
-    char *src = s;
-    char *dst = s;
-    while (*src) {
-        if (*src == '\\' && *(src + 1) != '\0') {
-            if (*(src + 1) == 'n') {
-                *dst = '\n';
-                src += 2;
-            } else if (*(src + 1) == 'r') {
-                *dst = '\r';
-                src += 2;
-            } else if (*(src + 1) == '\\') {
-                *dst = '\\';
-                src += 2;
-            } else {
-                *dst = *src;
-                src++;
-            }
-        } else {
-            *dst = *src;
-            src++;
-        }
-        dst++;
-    }
-    *dst = '\0';
-}
-
-static int escape_value(const char *src, char *dst, size_t dst_size) {
-    size_t di = 0;
-    for (size_t si = 0; src[si] != '\0'; si++) {
-        if (di + 2 >= dst_size) break;
-        if (src[si] == '\\') {
-            dst[di++] = '\\';
-            dst[di++] = '\\';
-        } else if (src[si] == '\n') {
-            dst[di++] = '\\';
-            dst[di++] = 'n';
-        } else if (src[si] == '\r') {
-            dst[di++] = '\\';
-            dst[di++] = 'r';
-        } else {
-            dst[di++] = src[si];
-        }
-    }
-    dst[di] = '\0';
-    return (int)di;
-}
-
-
-int kvs_split_token(char *msg, char *tokens[]) {
-
-	if (msg == NULL || tokens == NULL) return -1;
-
-
-
-	int idx = 0;
-	char *token = strtok(msg, " \r\n");
-	
-	while (token != NULL) {
-		//printf("idx: %d, %s\n", idx, token);
-		
-		tokens[idx ++] = token;
-		token = strtok(NULL, " \r\n");
-	}
-
-	return idx;
-}
-
-
 // SET Key Value
-// tokens[0] : SET
-// tokens[1] : Key
-// tokens[2] : Value
-int kvs_filter_protocol(char **tokens, int count, char *response) {
-
-	if (tokens[0] == NULL || count == 0 || response == NULL) return -1;
-
-	int cmd = KVS_CMD_START;
-	for (cmd = KVS_CMD_START;cmd < KVS_CMD_COUNT;cmd ++) {
-		if (strcmp(tokens[0], command[cmd]) == 0) {
-			break;
-		} 
-	}
-
-	int length = 0;
-	int ret = 0;
-	char *key = tokens[1];
-	char *value = tokens[2];
-	char value_buf[BUFFER_LENGTH] = {0};
-	const kvs_engine_t *engine = NULL;
-	char *result = NULL;
-	if (cmd >= KVS_CMD_COUNT) {
-		return sprintf(response, "ERROR\r\n");
-	}
-	if (key == NULL) {
-		return sprintf(response, "ERROR\r\n");
-	}
-	if (cmd_needs_value(cmd)) {
-		if (count < 3) {
-			return sprintf(response, "ERROR\r\n");
-		}
-		value = join_value_tokens(tokens, count, 2, value_buf, sizeof(value_buf));
-		if (!value) {
-			return sprintf(response, "ERROR\r\n");
-		}
-		unescape_value(value);
-	}
-	
-
-	switch(cmd) {
-#if ENABLE_ARRAY
-	case KVS_CMD_SET:
-		engine = kvs_get_default_engine();
-		if (!engine || !engine->set) { length = sprintf(response, "ERROR\r\n"); break; }
-		ret = engine->set(key, value);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		} else if (ret == 0) {
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "EXIST\r\n");
-		} 
-		
-		break;
-	case KVS_CMD_GET: {
-		engine = kvs_get_default_engine();
-		if (!engine || !engine->get) { length = sprintf(response, "ERROR\r\n"); break; }
-		result = engine->get(key);
-		if (result == NULL) {
-			length = sprintf(response, "NO EXIST\r\n");
-		} else {
-			length = sprintf(response, "%s\r\n", result);
-		}
-		break;
-	}
-	case KVS_CMD_DEL:
-		engine = kvs_get_default_engine();
-		if (!engine || !engine->del) { length = sprintf(response, "ERROR\r\n"); break; }
-		ret = engine->del(key);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
- 		} else if (ret == 0) {
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-	case KVS_CMD_MOD:
-		engine = kvs_get_default_engine();
-		if (!engine || !engine->mod) { length = sprintf(response, "ERROR\r\n"); break; }
-		ret = engine->mod(key, value);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
- 		} else if (ret == 0) {
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-	case KVS_CMD_EXIST:
-		engine = kvs_get_default_engine();
-		if (!engine || !engine->exists) { length = sprintf(response, "ERROR\r\n"); break; }
-		ret = engine->exists(key);
-		if (ret == 0) {
-			length = sprintf(response, "EXIST\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-#endif
-	// rbtree
-#if ENABLE_RBTREE
-	case KVS_CMD_RSET:
-		engine = kvs_engine_get("rbtree");
-		if (!engine || !engine->set) { length = sprintf(response, "ERROR\r\n"); break; }
-		ret = engine->set(key, value);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		} else if (ret == 0) {
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "EXIST\r\n");
-		} 
-		
-		break;
-	case KVS_CMD_RGET: {
-		engine = kvs_engine_get("rbtree");
-		if (!engine || !engine->get) { length = sprintf(response, "ERROR\r\n"); break; }
-		result = engine->get(key);
-		if (result == NULL) {
-			length = sprintf(response, "NO EXIST\r\n");
-		} else {
-			length = sprintf(response, "%s\r\n", result);
-		}
-		break;
-	}
-	case KVS_CMD_RDEL:
-		engine = kvs_engine_get("rbtree");
-		if (!engine || !engine->del) { length = sprintf(response, "ERROR\r\n"); break; }
-		ret = engine->del(key);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
- 		} else if (ret == 0) {
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-	case KVS_CMD_RMOD:
-		engine = kvs_engine_get("rbtree");
-		if (!engine || !engine->mod) { length = sprintf(response, "ERROR\r\n"); break; }
-		ret = engine->mod(key, value);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
- 		} else if (ret == 0) {
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-	case KVS_CMD_REXIST:
-		engine = kvs_engine_get("rbtree");
-		if (!engine || !engine->exists) { length = sprintf(response, "ERROR\r\n"); break; }
-		ret = engine->exists(key);
-		if (ret == 0) {
-			length = sprintf(response, "EXIST\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-#endif
-#if ENABLE_HASH
-	case KVS_CMD_HSET:
-		engine = kvs_engine_get("hash");
-		if (!engine || !engine->set) { length = sprintf(response, "ERROR\r\n"); break; }
-		ret = engine->set(key, value);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		} else if (ret == 0) {
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "EXIST\r\n");
-		} 
-		
-		break;
-	case KVS_CMD_HGET: {
-		engine = kvs_engine_get("hash");
-		if (!engine || !engine->get) { length = sprintf(response, "ERROR\r\n"); break; }
-		result = engine->get(key);
-		if (result == NULL) {
-			length = sprintf(response, "NO EXIST\r\n");
-		} else {
-			length = sprintf(response, "%s\r\n", result);
-		}
-		break;
-	}
-	case KVS_CMD_HDEL:
-		engine = kvs_engine_get("hash");
-		if (!engine || !engine->del) { length = sprintf(response, "ERROR\r\n"); break; }
-		ret = engine->del(key);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
- 		} else if (ret == 0) {
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-	case KVS_CMD_HMOD:
-		engine = kvs_engine_get("hash");
-		if (!engine || !engine->mod) { length = sprintf(response, "ERROR\r\n"); break; }
-		ret = engine->mod(key, value);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
- 		} else if (ret == 0) {
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-	case KVS_CMD_HEXIST:
-		engine = kvs_engine_get("hash");
-		if (!engine || !engine->exists) { length = sprintf(response, "ERROR\r\n"); break; }
-		ret = engine->exists(key);
-		if (ret == 0) {
-			length = sprintf(response, "EXIST\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-#endif
-#if ENABLE_SKIPTABLE
-	case SKVS_CMD_SET:
-		engine = kvs_engine_get("skiplist");
-		if (!engine || !engine->set) { length = sprintf(response, "ERROR\r\n"); break; }
-		ret = engine->set(key, value);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		} else if (ret == 0) {
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "EXIST\r\n");
-		} 
-		
-		break;
-	case SKVS_CMD_GET: {
-		engine = kvs_engine_get("skiplist");
-		if (!engine || !engine->get) { length = sprintf(response, "ERROR\r\n"); break; }
-		result = engine->get(key);
-		if (result == NULL) {
-			length = sprintf(response, "NO EXIST\r\n");
-		} else {
-			length = sprintf(response, "%s\r\n", result);
-		}
-		break;
-	}
-	case SKVS_CMD_DEL:
-		engine = kvs_engine_get("skiplist");
-		if (!engine || !engine->del) { length = sprintf(response, "ERROR\r\n"); break; }
-		ret = engine->del(key);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
- 		} else if (ret == 0) {
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-	case SKVS_CMD_MOD:
-		engine = kvs_engine_get("skiplist");
-		if (!engine || !engine->mod) { length = sprintf(response, "ERROR\r\n"); break; }
-		ret = engine->mod(key, value);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
- 		} else if (ret == 0) {
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-	case SKVS_CMD_EXIST:
-		engine = kvs_engine_get("skiplist");
-		if (!engine || !engine->exists) { length = sprintf(response, "ERROR\r\n"); break; }
-		ret = engine->exists(key);
-		if (ret == 0) {
-			length = sprintf(response, "EXIST\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-#endif
-
-	default: 
-		length = sprintf(response, "ERROR\r\n");
-	}
-
-	return length;
+// command.key : Key
+// command.value : Value
+int kvs_filter_protocol(command_t *command, char *response) {
+	return kvs_dispatch_command(command, kvs_get_default_engine(), response, BUFFER_LENGTH);
 }
 /*
  * msg: request message
@@ -648,33 +188,33 @@ int kvs_protocol(char *msg, int length, char *response) {  //
 		memcpy(header, msg + offset, header_len);
 		header[header_len] = '\0';
 
-		char header_copy[BUFFER_LENGTH];
-		memcpy(header_copy, header, header_len + 1);
-		char *cmd = strtok(header_copy, " ");
-		char *key = strtok(NULL, " ");
-		char *len_str = strtok(NULL, " ");
-		char *extra = strtok(NULL, " ");
-
 		char local_resp[BUFFER_LENGTH] = {0};
 		int one_len = 0;
+		char header_copy[BUFFER_LENGTH];
+		command_t length_command;
+		int vlen = 0;
+		int is_length_command = 0;
 
-		if (nl && cmd && key && len_str && !extra && is_number_str(len_str) && is_length_cmd(cmd)) {
-			int vlen = atoi(len_str);
+		memcpy(header_copy, header, header_len + 1);
+		is_length_command = protocol_parse_length_header(header_copy, &length_command, &vlen);
+		if (is_length_command == -1) return -1;
+
+		if (nl && is_length_command) {
 			int value_start = (int)(nl - msg) + 1;
 			if (value_start + vlen > length) break;
 
-			one_len = kvs_protocol_len(cmd, key, msg + value_start, vlen, local_resp);
+			one_len = kvs_protocol_len(length_command.name, length_command.key, msg + value_start, vlen, local_resp);
 
 			offset = value_start + vlen;
 			while (offset < length && (msg[offset] == '\n' || msg[offset] == '\r')) {
 				offset++;
 			}
 		} else {
-			char *tokens[KVS_MAX_TOKENS] = {0};
-			int count = kvs_split_token(header, tokens);
-			if (count == -1) return -1;
+			command_t command;
+			int parse_ret = protocol_parse_command(header, &command);
+			if (parse_ret == -1) return -1;
 
-			if (count > 0 && is_write_cmd_token(tokens[0])) {
+			if (command.token_count > 0 && protocol_command_is_write(command.type)) {
 				int ret1 = wal_append(header);
 				if (ret1 != 0) {
 					printf("wal_append have problems!");
@@ -682,7 +222,7 @@ int kvs_protocol(char *msg, int length, char *response) {  //
 				}
 			}
 
-			one_len = kvs_filter_protocol(tokens, count, local_resp);
+			one_len = kvs_filter_protocol(&command, local_resp);
 
 			if (nl) {
 				offset = (int)(nl - msg) + 1;
@@ -725,14 +265,13 @@ int kvs_protocol_wal(char *msg, int length, char *response) {  //
 
 	//printf("recv %d : %s\n", length, msg);
 
-	char *tokens[KVS_MAX_TOKENS] = {0};
-
-	int count = kvs_split_token(msg, tokens);
-	if (count == -1) return -1;
+	command_t command;
+	int parse_ret = protocol_parse_command(msg, &command);
+	if (parse_ret == -1) return -1;
 
 	//memcpy(response, msg, length);
 
-	int ret=kvs_filter_protocol(tokens, count, response);
+	int ret=kvs_filter_protocol(&command, response);
 	return ret;
 }
 int kvs_protocol_len(const char *cmd, const char *key, const char *value, int vlen, char *response) {
@@ -748,7 +287,7 @@ int kvs_protocol_len(const char *cmd, const char *key, const char *value, int vl
         free(tmp);
         return -1;
     }
-    escape_value(tmp, esc, esc_size);
+    protocol_escape_value(tmp, esc, esc_size);
 
     size_t line_size = strlen(cmd) + strlen(key) + strlen(esc) + 4;
     char *line = (char *)malloc(line_size);
@@ -759,7 +298,7 @@ int kvs_protocol_len(const char *cmd, const char *key, const char *value, int vl
     }
     snprintf(line, line_size, "%s %s %s", cmd, key, esc);
 
-    if (is_write_cmd_token(cmd)) {
+    if (protocol_command_is_write(protocol_command_type(cmd))) {
         wal_append(line);
     }
     int ret = kvs_protocol_wal(line, (int)strlen(line), response);
