@@ -1,86 +1,151 @@
-﻿# KVStore
+# KVStore
 
-KVStore is a lightweight C KV storage server built around TCP text commands and multiple Linux Network I/O Backends. The current implementation supports Reactor, Proactor, and NtyCo backends, multiple in-memory storage engines, WAL, Snapshot, and simple Master-Slave replication.
+KVStore is a lightweight C/C++ KV storage server project. It currently uses a TCP text protocol, Linux network I/O backends, multiple in-memory storage engines, WAL, Snapshot, and simple Master-Slave asynchronous replication.
 
-The project is being refactored in small engineering steps. The current engine layer introduces a unified `kvs_engine_t` interface while keeping the old command format and compatibility prefixes.
+The project is being refactored in small steps. The current completed step is directory cleanup plus an `engine` abstraction layer. Existing command behavior is kept compatible.
 
-## Features
+## Current Architecture
 
-- TCP KV server with Linux epoll Reactor as the default backend.
-- Optional Proactor backend based on `io_uring`.
-- Optional NtyCo coroutine backend.
-- Unified engine interface for Array, Hash, RBTree, and SkipList wrappers.
-- Runtime default engine selection for plain `SET/GET/DEL/MOD/EXIST` commands.
-- Compatibility command prefixes for forcing a specific engine.
-- WAL append and replay.
-- Snapshot save/load.
-- Simple Master-Slave asynchronous replication.
-- End-to-end TCP testcase program.
-- Multi-language client examples.
+```text
+client / testcase
+        |
+        v
+TCP text protocol
+        |
+        v
+network backend
+  - Reactor: current default and recommended backend
+  - Proactor: retained extension backend
+  - NtyCo: retained extension backend
+        |
+        v
+kvstore command flow
+  - command parsing and execution are still mainly in src/kvstore.c
+  - WAL append/replay and Snapshot logic keep their existing behavior
+        |
+        v
+engine layer
+  - unified kvs_engine_t interface
+        |
+        v
+storage engines
+  - array
+  - hash
+  - rbtree
+  - skiplist
+```
+
+This is not yet a full protocol / dispatcher / network split. That is a later refactor target.
 
 ## Directory Layout
 
 ```text
 kvstore-finish/
-├── include/
-│   ├── engine.h
-│   ├── kvstore.h
-│   └── server.h
-├── src/
-│   ├── engine.c
-│   ├── kvstore.c
-│   ├── reactor.c
-│   ├── proactor.c
-│   ├── ntyco.c
-│   ├── kvs_array.c
-│   ├── kvs_hash.c
-│   ├── kvs_rbtree.c
-│   ├── kvs_skiptable.c
-│   ├── wal.c
-│   ├── snapshot.c
-│   └── memloop.c
-├── client/examples/
-├── test/assets/
-├── docs/
-│   ├── engine.md
-│   └── legacy/
-├── scripts/
-├── data/
-├── bin/
-├── NtyCo/
+├── include/          public project headers
+├── src/              server core source code
+├── client/           client code
+├── client/examples/  multi-language client examples
+├── test/             test programs
+├── test/assets/      test resources
+├── docs/             project documentation
+├── docs/legacy/      old reference material
+├── scripts/          helper scripts
+├── data/             runtime WAL / Snapshot data
+├── bin/              build outputs
+├── NtyCo/            retained coroutine backend dependency
 ├── Makefile
 └── README.md
 ```
 
+## Implemented Features
+
+- TCP KV server.
+- Linux epoll Reactor backend as the current default recommendation.
+- Proactor and NtyCo network backends retained as extensions.
+- In-memory storage engines: `array`, `hash`, `rbtree`, `skiplist`.
+- Unified `kvs_engine_t` wrapper interface in `include/engine.h`.
+- Runtime default engine selection for plain commands.
+- Compatibility command prefixes for selecting a specific engine.
+- WAL append and replay.
+- Snapshot save/load.
+- Simple Master-Slave asynchronous replication.
+- `testcase` TCP test program.
+
 ## Engine Layer
 
-The engine layer is a thin abstraction over the existing storage implementations. Its goal is to let upper code call a common interface instead of directly depending on a specific array, hash, rbtree, or skiplist function.
+The engine layer is a thin abstraction over the existing storage engines. Its design goal is to reduce direct coupling between upper command execution code and concrete storage implementations.
 
-`include/engine.h` defines `kvs_engine_t` with common operations:
+`include/engine.h` defines `kvs_engine_t`. It exposes common operations:
 
 ```c
-set / get / del / mod / exists
+int (*set)(const char *key, const char *value);
+char *(*get)(const char *key);
+int (*del)(const char *key);
+int (*mod)(const char *key, const char *value);
+int (*exists)(const char *key);
 ```
 
-`src/engine.c` currently wraps the existing implementations without changing their data structures or return semantics:
+`src/engine.c` provides wrappers for the existing implementations:
 
 - `array` wraps `kvs_array_*`.
 - `hash` wraps `kvs_hash_*`.
 - `rbtree` wraps `kvs_rbtree_*`.
 - `skiplist` wraps `kvs_skiplist_*`.
 
-The `dump` and `load` function pointers exist in the interface, but persistence still follows the existing WAL/Snapshot path. They are reserved for later cleanup.
+The wrappers preserve existing return values and behavior. The layer does not introduce a new storage algorithm.
+
+The interface also contains `init`, `destroy`, `dump`, and `load` function pointers. In the current step, these are reserved interface slots. Existing initialization, WAL, and Snapshot flows remain unchanged.
+
+## Storage Engine Positioning
+
+- `array`: baseline engine and default when no engine is selected. It is useful for compatibility and simple validation.
+- `hash`: hash table based key-value engine, suitable for normal key lookup tests.
+- `rbtree`: tree-based engine, useful for validating ordered tree implementation behavior.
+- `skiplist`: skiplist-based engine, kept as another ordered in-memory implementation.
+
+All four are in-memory engines. Durability is still provided by the existing WAL and Snapshot command flow.
+
+## Commands
+
+Plain commands use the startup-selected default engine:
+
+```text
+SET key value
+GET key
+DEL key
+MOD key value
+EXIST key
+```
+
+If no default engine is provided at startup, plain commands use `array`, preserving the old behavior.
+
+Old command prefixes remain supported for compatibility and debugging. They force a specific engine regardless of the selected default engine:
+
+```text
+RSET / RGET / RDEL / RMOD / REXIST  -> rbtree
+HSET / HGET / HDEL / HMOD / HEXIST  -> hash
+SSET / SGET / SDEL / SMOD / SEXIST  -> skiplist
+```
+
+The response style remains the existing one, such as:
+
+```text
+OK
+EXIST
+NO EXIST
+ERROR
+```
 
 ## Build
 
-Build in Linux or WSL2. Native Windows/MinGW is intentionally blocked by the Makefile because the server uses POSIX/Linux headers and APIs.
+Build in Linux or WSL2. Native Windows / MinGW build is not supported by the Makefile because the server uses POSIX/Linux APIs.
 
 ```bash
 make clean
 make
 ```
 
-Select another Network I/O Backend:
+Select a network backend:
 
 ```bash
 make BACKEND=reactor
@@ -88,7 +153,7 @@ make BACKEND=proactor
 make BACKEND=ntyco
 ```
 
-Build outputs:
+Build outputs are placed under `bin/`:
 
 ```text
 bin/kvstore
@@ -98,7 +163,7 @@ bin/obj/*.o
 
 ## Run
 
-Run from `data/` if you want WAL and Snapshot files to remain under `data/`:
+Run from `data/` if you want `wal.log` and `snapshot.db` to stay under the runtime data directory:
 
 ```bash
 cd data
@@ -115,9 +180,7 @@ cd data
 ../bin/kvstore 2000 master skiplist
 ```
 
-If no engine is provided, the default is `array`, preserving the original behavior for plain commands.
-
-Slave mode keeps the existing role arguments and may also receive a default engine:
+Slave mode keeps the existing argument form and can also receive a default engine:
 
 ```bash
 cd data
@@ -125,51 +188,9 @@ cd data
 ../bin/kvstore <master_ip> 2000 slave hash
 ```
 
-## Protocol And Compatibility
+## Test
 
-Plain commands use the startup-selected default engine:
-
-```text
-SET key value
-GET key
-DEL key
-MOD key value
-EXIST key
-```
-
-Compatibility prefixes are still supported and force a specific engine regardless of the default engine:
-
-```text
-RSET/RGET/RDEL/RMOD/REXIST -> rbtree
-HSET/HGET/HDEL/HMOD/HEXIST -> hash
-SSET/SGET/SDEL/SMOD/SEXIST -> skiplist
-```
-
-The plain `SET/GET/DEL/MOD/EXIST` commands default to `array` when no engine is selected. Their response semantics remain unchanged: `OK`, `EXIST`, `NO EXIST`, or `ERROR`.
-
-Long values use the existing length protocol:
-
-```text
-SET article 25\r\n
-hello
-kvstore
-world
-```
-
-## Engine Positioning
-
-- `array`: simple baseline engine, useful for compatibility and basic validation.
-- `hash`: expected default choice for normal key-value lookup workloads.
-- `rbtree`: ordered tree implementation, useful for validating tree-based behavior.
-- `skiplist`: probabilistic ordered structure kept as an additional engine implementation.
-
-These are in-memory engines. Persistence is still provided by WAL and Snapshot around the command flow.
-
-## Persistence And Replication
-
-WAL, Snapshot, and Master-Slave replication behavior are unchanged by the engine abstraction. Runtime data such as `wal.log` and `snapshot.db` should stay under `data/` by starting the server from that directory.
-
-## Testing
+Start the server first, then run testcase from the project root:
 
 ```bash
 bin/testcase 127.0.0.1 2000 all-basic
@@ -178,16 +199,12 @@ bin/testcase 127.0.0.1 2000 rbtree-basic
 bin/testcase 127.0.0.1 2000 skiplist-basic
 ```
 
-You can also start with a non-array default engine and test plain commands through `raw` mode:
+## Next Refactor Plan
 
-```bash
-bin/testcase 127.0.0.1 2000 raw "SET name zhou" "OK\r\n"
-bin/testcase 127.0.0.1 2000 raw "GET name" "zhou\r\n"
-```
+The next planned cleanup is to make boundaries clearer without changing protocol behavior:
 
-## Next Refactor Direction
-
-- Move command execution into a dedicated dispatcher layer.
-- Split protocol parsing and response formatting out of `kvstore.c`.
-- Route WAL/Snapshot persistence through cleaner engine-facing hooks where appropriate.
-- Keep Network I/O Backends focused on socket, event loop, recv, and send responsibilities.
+- Split protocol parsing from command execution.
+- Add a dispatcher layer responsible for calling engine, WAL, Snapshot, and replication-related command flow.
+- Keep network backends focused on socket I/O, event loop, receive, and send.
+- Keep Reactor, Proactor, and NtyCo available.
+- Keep existing command semantics and testcase behavior unchanged.

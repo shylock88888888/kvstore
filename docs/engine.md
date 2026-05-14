@@ -1,14 +1,28 @@
-﻿# Engine Layer
+# Engine Layer
 
-## Goal
+This document describes the current `engine` layer in KVStore. It reflects the completed refactor step only; it does not describe a new storage engine or a full protocol/dispatcher split.
 
-The engine layer provides a common interface for the project's existing in-memory storage engines. It is an engineering refactor boundary: upper code can call `set`, `get`, `del`, `mod`, and `exists` through one interface without knowing whether the underlying implementation is array, hash, rbtree, or skiplist.
+## Design Goal
 
-This layer does not add a new storage algorithm and does not change the old protocol behavior.
+The engine layer provides one common interface for the existing in-memory storage engines:
+
+- `array`
+- `hash`
+- `rbtree`
+- `skiplist`
+
+Before this step, upper command code needed to call concrete functions such as `kvs_array_set`, `kvs_hash_set`, or `kvs_rbtree_set` directly. The new layer lets upper code call a `kvs_engine_t` interface instead.
+
+The goal is:
+
+- keep existing behavior unchanged;
+- keep old commands compatible;
+- make later dispatcher/protocol cleanup easier;
+- avoid changing WAL, Snapshot, replication, or network backend behavior in this step.
 
 ## Interface
 
-`include/engine.h` defines `kvs_engine_t`:
+`include/engine.h` defines:
 
 ```c
 typedef struct kvs_engine {
@@ -28,22 +42,32 @@ typedef struct kvs_engine {
 } kvs_engine_t;
 ```
 
-The lookup entry point is:
+Lookup is done through:
 
 ```c
 const kvs_engine_t *kvs_engine_get(const char *engine_name);
 ```
 
-The current wrappers are intentionally thin. They forward calls to the existing implementation functions and preserve the existing return values.
+Current command execution uses the CRUD part of the interface:
 
-## Current Engines
+```text
+set / get / del / mod / exists
+```
 
-- `array`: wraps `kvs_array_set/get/del/mod/exist` and is the default when no engine is selected.
-- `hash`: wraps `kvs_hash_set/get/del/mod/exist`.
-- `rbtree`: wraps `kvs_rbtree_set/get/del/mod/exist`.
-- `skiplist`: wraps `kvs_skiplist_set/get/del/mod/exist`.
+The `init`, `destroy`, `dump`, and `load` fields are present for the interface shape, but current startup, shutdown, WAL, and Snapshot paths still use the existing project logic.
 
-`init`, `destroy`, `dump`, and `load` are present in the interface, but the current initialization and persistence flows still use the existing project logic. This avoids changing WAL, Snapshot, or startup behavior during this refactor step.
+## Current Wrappers
+
+`src/engine.c` contains thin wrappers:
+
+```text
+array    -> kvs_array_set/get/del/mod/exist
+hash     -> kvs_hash_set/get/del/mod/exist
+rbtree   -> kvs_rbtree_set/get/del/mod/exist
+skiplist -> kvs_skiplist_set/get/del/mod/exist
+```
+
+These wrappers do not change data structures, ownership rules, or return semantics. They only adapt the existing functions to the common `kvs_engine_t` shape.
 
 ## Default Engine
 
@@ -56,13 +80,13 @@ The server can select the default engine at startup:
 ./bin/kvstore 2000 master skiplist
 ```
 
-If no engine is provided, plain commands use `array`, preserving old behavior:
+If no engine is passed, the default is `array`:
 
 ```bash
 ./bin/kvstore 2000 master
 ```
 
-Plain commands route to the selected default engine:
+Plain commands use the default engine:
 
 ```text
 SET key value
@@ -72,26 +96,59 @@ MOD key value
 EXIST key
 ```
 
+This keeps the old default behavior while allowing the same plain command set to target another engine at startup.
+
 ## Compatibility Prefixes
 
-Old explicit engine prefixes remain supported:
+Old engine-specific prefixes are still supported. They force a target engine and ignore the startup-selected default:
 
 ```text
-RSET/RGET/RDEL/RMOD/REXIST -> rbtree
-HSET/HGET/HDEL/HMOD/HEXIST -> hash
-SSET/SGET/SDEL/SMOD/SEXIST -> skiplist
+RSET / RGET / RDEL / RMOD / REXIST  -> rbtree
+HSET / HGET / HDEL / HMOD / HEXIST  -> hash
+SSET / SGET / SDEL / SMOD / SEXIST  -> skiplist
 ```
 
-These prefixes are useful for compatibility with existing tests and for debugging a specific engine even when the default engine is different.
+These prefixes are kept for compatibility with older tests and for debugging individual engines.
 
-## Design Notes
+There is no separate `A*` prefix for `array`. Use plain commands with the default engine set to `array`.
 
-The current architecture still has protocol parsing and command execution inside `kvstore.c`. The engine layer reduces direct dependency on concrete CRUD functions, but it is not yet a full dispatcher/protocol split.
+## Engine Positioning
 
-A future cleanup can move responsibilities toward:
+`array` is the baseline compatibility engine. It remains the default when no engine argument is provided.
+
+`hash` is the hash table implementation and is useful for normal key-value lookup validation.
+
+`rbtree` is the red-black tree implementation and remains available through both the default engine mechanism and the `R*` compatibility commands.
+
+`skiplist` is the skiplist implementation and remains available through both the default engine mechanism and the `S*` compatibility commands.
+
+All engines are currently in-memory implementations. WAL and Snapshot are outside the engine wrappers in the current architecture.
+
+## Relationship To Other Layers
+
+Current state:
 
 ```text
-protocol -> dispatcher -> engine
+network backend -> kvstore.c protocol/command flow -> kvs_engine_t -> concrete engine
 ```
 
-In that structure, protocol parsing would produce command objects, dispatcher would decide which engine to call, and the engine layer would remain the storage interface boundary.
+Network backends are responsible for network I/O. They should stay focused on socket operations, event loops, receive, and send.
+
+The current default and recommended backend is Reactor. Proactor and NtyCo remain in the project as extension backends.
+
+## Later Refactor Direction
+
+A future step can split the current `kvstore.c` command flow into clearer layers:
+
+```text
+network backend -> protocol -> dispatcher -> engine
+```
+
+Planned responsibilities:
+
+- `protocol`: parse wire commands and validate command shape.
+- `dispatcher`: decide which engine to call and keep WAL/Snapshot/replication command behavior in the right place.
+- `engine`: provide storage operations through `kvs_engine_t`.
+- `network backend`: handle only network I/O.
+
+That later split should preserve existing command semantics and testcase behavior.
