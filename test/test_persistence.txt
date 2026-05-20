@@ -1,0 +1,92 @@
+# 持久化测试
+
+这个文件说明 WAL 和 Snapshot 的恢复检查流程。
+
+## WAL 恢复
+
+也可以直接运行完整测试报告脚本：
+
+```bash
+scripts/run_test_report.sh 2000 hash 10000
+```
+
+报告会输出每个测试项耗时、benchmark QPS 和关键文件大小。
+
+终端 1：
+
+```bash
+cd data
+rm -f wal.log snapshot.db runtime.log
+../bin/kvstore 2000 master hash
+```
+
+终端 2：
+
+```bash
+bin/testcase 127.0.0.1 2000 raw "SET wal_key wal_value" $'OK\r\n'
+bin/testcase 127.0.0.1 2000 raw "HSET wal_hkey wal_hvalue" $'OK\r\n'
+bin/testcase 127.0.0.1 2000 raw "RSET wal_rkey wal_rvalue" $'OK\r\n'
+bin/testcase 127.0.0.1 2000 raw "SSET wal_skey wal_svalue" $'OK\r\n'
+```
+
+检查 WAL 行数：
+
+```bash
+wc -l data/wal.log
+```
+
+不要删除 `wal.log`，停止服务后重启：
+
+```bash
+cd data
+../bin/kvstore 2000 master hash
+```
+
+验证数据恢复：
+
+```bash
+bin/testcase 127.0.0.1 2000 raw "GET wal_key" $'wal_value\r\n'
+bin/testcase 127.0.0.1 2000 raw "HGET wal_hkey" $'wal_hvalue\r\n'
+bin/testcase 127.0.0.1 2000 raw "RGET wal_rkey" $'wal_rvalue\r\n'
+bin/testcase 127.0.0.1 2000 raw "SGET wal_skey" $'wal_svalue\r\n'
+```
+
+再次检查 `wal.log` 行数。仅仅因为服务重启回放，WAL 不应该重复增长。
+
+## WAL 坏记录恢复
+
+自动冒烟测试：
+
+```bash
+scripts/test_wal_corrupt.sh 2000 hash
+```
+
+脚本会创建一个 WAL 文件，其中一条是格式错误记录，前后各有有效记录。启动时应跳过坏记录，继续回放后续有效记录，并在 `data/runtime.log` 中打印 replay 统计。
+
+## Snapshot 恢复
+
+干净启动：
+
+```bash
+cd data
+rm -f wal.log snapshot.db runtime.log
+../bin/kvstore 2000 master hash
+```
+
+写入数据：
+
+```bash
+bin/testcase 127.0.0.1 2000 raw "SET snap_key snap_value" $'OK\r\n'
+bin/testcase 127.0.0.1 2000 raw "HSET snap_hkey snap_hvalue" $'OK\r\n'
+bin/testcase 127.0.0.1 2000 raw "RSET snap_rkey snap_rvalue" $'OK\r\n'
+bin/testcase 127.0.0.1 2000 raw "SSET snap_skey snap_svalue" $'OK\r\n'
+```
+
+按 `Ctrl+C` 停止服务，触发 Snapshot 保存。重启后验证：
+
+```bash
+bin/testcase 127.0.0.1 2000 raw "GET snap_key" $'snap_value\r\n'
+bin/testcase 127.0.0.1 2000 raw "HGET snap_hkey" $'snap_hvalue\r\n'
+bin/testcase 127.0.0.1 2000 raw "RGET snap_rkey" $'snap_rvalue\r\n'
+bin/testcase 127.0.0.1 2000 raw "SGET snap_skey" $'snap_svalue\r\n'
+```

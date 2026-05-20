@@ -10,11 +10,14 @@ OBJ_DIR := $(BIN_DIR)/obj
 
 TARGET := $(BIN_DIR)/kvstore
 TESTCASE := $(BIN_DIR)/testcase
+BENCHMARK_CLIENT := $(BIN_DIR)/benchmark_client
 
 COMMON_SRCS := \
 	$(SRC_DIR)/kvstore.c \
+	$(SRC_DIR)/error.c \
 	$(SRC_DIR)/engine.c \
 	$(SRC_DIR)/protocol.c \
+	$(SRC_DIR)/session.c \
 	$(SRC_DIR)/dispatcher.c \
 	$(SRC_DIR)/kvs_array.c \
 	$(SRC_DIR)/kvs_rbtree.c \
@@ -57,9 +60,9 @@ endif
 NETWORK_OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(NETWORK_SRCS))
 OBJS := $(COMMON_OBJS) $(NETWORK_OBJS)
 
-.PHONY: all server testcase clean backend-info ntyco-lib dirs check-env
+.PHONY: all server testcase benchmark clean backend-info ntyco-lib dirs check-env
 
-all: check-env backend-info server testcase
+all: check-env backend-info server testcase benchmark
 
 check-env:
 ifeq ($(OS),Windows_NT)
@@ -85,10 +88,15 @@ $(TESTCASE): $(TEST_DIR)/testcase.c | dirs
 
 testcase: $(TESTCASE)
 
+$(BENCHMARK_CLIENT): $(TEST_DIR)/benchmark_client.c | dirs
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $<
+
+benchmark: $(BENCHMARK_CLIENT)
+
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c | dirs
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 clean:
 	rm -rf $(OBJ_DIR)
-	rm -f $(TARGET) $(TESTCASE) $(TARGET).exe $(TESTCASE).exe
+	rm -f $(TARGET) $(TESTCASE) $(BENCHMARK_CLIENT) $(TARGET).exe $(TESTCASE).exe $(BENCHMARK_CLIENT).exe
 

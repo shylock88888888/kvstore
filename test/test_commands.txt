@@ -1,0 +1,103 @@
+# 基础命令测试
+
+这个文件用于手工检查基础命令。
+
+## 启动服务
+
+```bash
+cd data
+rm -f wal.log snapshot.db runtime.log
+../bin/kvstore 2000 master array
+```
+
+## 普通命令
+
+普通命令走启动时选择的默认 engine。
+
+```text
+SET name alice
+GET name
+MOD name bob
+GET name
+EXIST name
+DEL name
+EXIST name
+```
+
+预期响应顺序：
+
+```text
+OK
+alice
+OK
+bob
+EXIST
+OK
+NO EXIST
+```
+
+## Array 前缀命令
+
+```text
+ASET akey avalue
+AGET akey
+AMOD akey avalue2
+AGET akey
+AEXIST akey
+ADEL akey
+AEXIST akey
+```
+
+## Hash 命令
+
+```text
+HSET hkey hvalue
+HGET hkey
+HMOD hkey hvalue2
+HGET hkey
+HEXIST hkey
+HDEL hkey
+HEXIST hkey
+```
+
+## RBTree 命令
+
+```text
+RSET rkey rvalue
+RGET rkey
+RMOD rkey rvalue2
+RGET rkey
+REXIST rkey
+RDEL rkey
+REXIST rkey
+```
+
+## SkipList 命令
+
+```text
+SSET skey svalue
+SGET skey
+SMOD skey svalue2
+SGET skey
+SEXIST skey
+SDEL skey
+SEXIST skey
+```
+
+## testcase
+
+```bash
+bin/testcase 127.0.0.1 2000 all-basic
+bin/testcase 127.0.0.1 2000 hash-basic
+bin/testcase 127.0.0.1 2000 rbtree-basic
+bin/testcase 127.0.0.1 2000 skiplist-basic
+```
+
+Bash 下 raw 模式示例，预期响应带 CRLF：
+
+```bash
+bin/testcase 127.0.0.1 2000 raw "SET raw_key raw_value" $'OK\r\n'
+bin/testcase 127.0.0.1 2000 raw "GET raw_key" $'raw_value\r\n'
+bin/testcase 127.0.0.1 2000 raw "ASET raw_array raw_value" $'OK\r\n'
+bin/testcase 127.0.0.1 2000 raw "AGET raw_array" $'raw_value\r\n'
+```

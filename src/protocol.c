@@ -4,8 +4,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * Protocol 层只负责识别命令、拆分 key/value 和处理 value 转义。
+ * 它不调用 engine、不写 WAL，也不处理 socket，保持协议解析和命令执行解耦。
+ */
+
 static const char *g_command_names[] = {
 	"SET", "GET", "DEL", "MOD", "EXIST",
+	"ASET", "AGET", "ADEL", "AMOD", "AEXIST",
 	"RSET", "RGET", "RDEL", "RMOD", "REXIST",
 	"HSET", "HGET", "HDEL", "HMOD", "HEXIST",
 	"SSET", "SGET", "SDEL", "SMOD", "SEXIST"
@@ -29,6 +35,8 @@ int protocol_command_needs_value(command_type_t type) {
 	switch (type) {
 	case KVS_CMD_SET:
 	case KVS_CMD_MOD:
+	case KVS_CMD_ASET:
+	case KVS_CMD_AMOD:
 	case KVS_CMD_RSET:
 	case KVS_CMD_RMOD:
 	case KVS_CMD_HSET:
@@ -46,6 +54,9 @@ int protocol_command_is_write(command_type_t type) {
 	case KVS_CMD_SET:
 	case KVS_CMD_DEL:
 	case KVS_CMD_MOD:
+	case KVS_CMD_ASET:
+	case KVS_CMD_ADEL:
+	case KVS_CMD_AMOD:
 	case KVS_CMD_RSET:
 	case KVS_CMD_RDEL:
 	case KVS_CMD_RMOD:
@@ -93,6 +104,10 @@ static char *join_value_tokens(char **tokens, int count, int start_idx, char *bu
 		const char *part = tokens[i];
 		size_t part_len = strlen(part);
 
+		/*
+		 * 普通行协议允许 value 中包含空格。strtok 已经按空白切开 token，
+		 * 这里把 value 起始后的 token 拼回去，保持旧协议行为。
+		 */
 		if (i != start_idx && used + 1 < buf_size) {
 			buf[used++] = ' ';
 			buf[used] = '\0';
@@ -120,6 +135,10 @@ static void unescape_value(char *s) {
 
 	char *src = s;
 	char *dst = s;
+	/*
+	 * WAL/Snapshot 使用单行文本保存普通命令，因此回放时需要把 \n/\r/\\
+	 * 还原成真实 value 字节。
+	 */
 	while (*src) {
 		if (*src == '\\' && *(src + 1) != '\0') {
 			if (*(src + 1) == 'n') {
@@ -156,6 +175,10 @@ int protocol_escape_value(const char *src, char *dst, size_t dst_size) {
 			break;
 		}
 
+		/*
+		 * 只转义会破坏单行记录边界的字符，避免 WAL/Snapshot 回放时把一个
+		 * value 拆成多条命令。
+		 */
 		if (src[si] == '\\') {
 			dst[di++] = '\\';
 			dst[di++] = '\\';
@@ -185,6 +208,10 @@ int protocol_parse_command(char *request, command_t *command) {
 	memset(command, 0, sizeof(*command));
 	command->type = KVS_CMD_UNKNOWN;
 
+	/*
+	 * 这里会原地修改 request。调用方在需要保留原始命令写 WAL 时，必须先拷贝
+	 * 一份原始行，避免 strtok 改写空白分隔符。
+	 */
 	char *token = strtok(request, " \r\n");
 	while (token != NULL && count < KVS_MAX_TOKENS) {
 		tokens[count++] = token;
@@ -242,6 +269,10 @@ int protocol_parse_length_header(char *header, command_t *command, int *value_le
 	len_str = strtok(NULL, " ");
 	extra = strtok(NULL, " ");
 
+	/*
+	 * length-style 头必须精确为三个字段。多出的字段可能意味着它其实是普通命令，
+	 * 这里返回 0 让上层继续按普通行协议处理。
+	 */
 	if (!cmd || !key || !len_str || extra) {
 		return 0;
 	}

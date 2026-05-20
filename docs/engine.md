@@ -1,28 +1,17 @@
-# Engine Layer
+# Engine
 
-This document describes the current `engine` layer in KVStore. It reflects the completed refactor step only; it does not describe a new storage engine or a full protocol/dispatcher split.
+Engine 层在已有内存存储实现之上提供统一接口。
 
-## Design Goal
+## 文件
 
-The engine layer provides one common interface for the existing in-memory storage engines:
+```text
+include/engine.h
+src/engine.c
+```
 
-- `array`
-- `hash`
-- `rbtree`
-- `skiplist`
+## kvs_engine_t
 
-Before this step, upper command code needed to call concrete functions such as `kvs_array_set`, `kvs_hash_set`, or `kvs_rbtree_set` directly. The new layer lets upper code call a `kvs_engine_t` interface instead.
-
-The goal is:
-
-- keep existing behavior unchanged;
-- keep old commands compatible;
-- make later dispatcher/protocol cleanup easier;
-- avoid changing WAL, Snapshot, replication, or network backend behavior in this step.
-
-## Interface
-
-`include/engine.h` defines:
+`kvs_engine_t` 是 dispatcher 使用的统一接口：
 
 ```c
 typedef struct kvs_engine {
@@ -42,36 +31,23 @@ typedef struct kvs_engine {
 } kvs_engine_t;
 ```
 
-Lookup is done through:
+查找 engine：
 
 ```c
 const kvs_engine_t *kvs_engine_get(const char *engine_name);
 ```
 
-Current command execution uses the CRUD part of the interface:
+当前主要操作：
 
 ```text
 set / get / del / mod / exists
 ```
 
-The `init`, `destroy`, `dump`, and `load` fields are present for the interface shape, but current startup, shutdown, WAL, and Snapshot paths still use the existing project logic.
+`dump/load` 用于 Snapshot save/load 和 Master full sync。每个具体 engine 负责序列化和恢复自己的数据空间。Array dump 使用 `ASET` 记录；旧的 `SET` array 记录仍可兼容加载。
 
-## Current Wrappers
+## 默认 Engine
 
-`src/engine.c` contains thin wrappers:
-
-```text
-array    -> kvs_array_set/get/del/mod/exist
-hash     -> kvs_hash_set/get/del/mod/exist
-rbtree   -> kvs_rbtree_set/get/del/mod/exist
-skiplist -> kvs_skiplist_set/get/del/mod/exist
-```
-
-These wrappers do not change data structures, ownership rules, or return semantics. They only adapt the existing functions to the common `kvs_engine_t` shape.
-
-## Default Engine
-
-The server can select the default engine at startup:
+启动示例：
 
 ```bash
 ./bin/kvstore 2000 master array
@@ -80,75 +56,56 @@ The server can select the default engine at startup:
 ./bin/kvstore 2000 master skiplist
 ```
 
-If no engine is passed, the default is `array`:
+如果不传 engine：
 
 ```bash
 ./bin/kvstore 2000 master
 ```
 
-Plain commands use the default engine:
+默认 engine 是 `array`。
+
+普通命令使用当前默认 engine：
 
 ```text
-SET key value
-GET key
-DEL key
-MOD key value
-EXIST key
+SET / GET / DEL / MOD / EXIST
 ```
 
-This keeps the old default behavior while allowing the same plain command set to target another engine at startup.
+## 各 Engine 定位
 
-## Compatibility Prefixes
+- `array`：基础兼容 engine，也是默认启动行为。
+- `hash`：hash table 实现。
+- `rbtree`：red-black tree 实现。
+- `skiplist`：skiplist 实现。
 
-Old engine-specific prefixes are still supported. They force a target engine and ignore the startup-selected default:
+所有 engine 当前都是内存实现。
+
+## 独立数据空间
+
+不同 engine 的数据空间相互独立。默认 engine 为 `array` 时：
 
 ```text
-RSET / RGET / RDEL / RMOD / REXIST  -> rbtree
-HSET / HGET / HDEL / HMOD / HEXIST  -> hash
-SSET / SGET / SDEL / SMOD / SEXIST  -> skiplist
+SET key value      -> 写入 array
+HGET key           -> 查询 hash，返回 NO EXIST
+GET key            -> 查询 array，返回 value
 ```
 
-These prefixes are kept for compatibility with older tests and for debugging individual engines.
-
-There is no separate `A*` prefix for `array`. Use plain commands with the default engine set to `array`.
-
-## Engine Positioning
-
-`array` is the baseline compatibility engine. It remains the default when no engine argument is provided.
-
-`hash` is the hash table implementation and is useful for normal key-value lookup validation.
-
-`rbtree` is the red-black tree implementation and remains available through both the default engine mechanism and the `R*` compatibility commands.
-
-`skiplist` is the skiplist implementation and remains available through both the default engine mechanism and the `S*` compatibility commands.
-
-All engines are currently in-memory implementations. WAL and Snapshot are outside the engine wrappers in the current architecture.
-
-## Relationship To Other Layers
-
-Current state:
+类似地：
 
 ```text
-network backend -> kvstore.c protocol/command flow -> kvs_engine_t -> concrete engine
+HSET key hv        -> 写入 hash
+GET key            -> 查询默认 engine
+HGET key           -> 查询 hash
 ```
 
-Network backends are responsible for network I/O. They should stay focused on socket operations, event loops, receive, and send.
+## 旧前缀的作用
 
-The current default and recommended backend is Reactor. Proactor and NtyCo remain in the project as extension backends.
-
-## Later Refactor Direction
-
-A future step can split the current `kvstore.c` command flow into clearer layers:
+前缀命令用于兼容和调试：
 
 ```text
-network backend -> protocol -> dispatcher -> engine
+A* -> array
+H* -> hash
+R* -> rbtree
+S* -> skiplist
 ```
 
-Planned responsibilities:
-
-- `protocol`: parse wire commands and validate command shape.
-- `dispatcher`: decide which engine to call and keep WAL/Snapshot/replication command behavior in the right place.
-- `engine`: provide storage operations through `kvs_engine_t`.
-- `network backend`: handle only network I/O.
-
-That later split should preserve existing command semantics and testcase behavior.
+它们也适合 Snapshot/full-sync 记录，因为前缀能明确表示目标 engine。测试启动时默认 engine 时，请使用普通命令。

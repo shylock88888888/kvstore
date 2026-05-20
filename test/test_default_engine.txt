@@ -1,0 +1,67 @@
+# 默认 Engine 测试
+
+这个测试用于验证启动时选择的默认 engine。
+
+只使用普通命令：
+
+```text
+SET / GET / DEL / MOD / EXIST
+```
+
+不要在这个测试里使用 `A*`、`H*`、`R*`、`S*` 命令，因为这些前缀会强制访问指定 engine。
+
+## Array
+
+终端 1：
+
+```bash
+cd data
+rm -f wal.log snapshot.db runtime.log
+../bin/kvstore 2000 master array
+```
+
+终端 2：
+
+```bash
+bin/testcase 127.0.0.1 2000 raw "SET default_key array_value" $'OK\r\n'
+bin/testcase 127.0.0.1 2000 raw "GET default_key" $'array_value\r\n'
+```
+
+## Hash
+
+```bash
+cd data
+rm -f wal.log snapshot.db runtime.log
+../bin/kvstore 2000 master hash
+```
+
+```bash
+bin/testcase 127.0.0.1 2000 raw "SET default_key hash_value" $'OK\r\n'
+bin/testcase 127.0.0.1 2000 raw "GET default_key" $'hash_value\r\n'
+```
+
+## RBTree
+
+```bash
+cd data
+rm -f wal.log snapshot.db runtime.log
+../bin/kvstore 2000 master rbtree
+```
+
+```bash
+bin/testcase 127.0.0.1 2000 raw "SET default_key rbtree_value" $'OK\r\n'
+bin/testcase 127.0.0.1 2000 raw "GET default_key" $'rbtree_value\r\n'
+```
+
+## SkipList
+
+```bash
+cd data
+rm -f wal.log snapshot.db runtime.log
+../bin/kvstore 2000 master skiplist
+```
+
+```bash
+bin/testcase 127.0.0.1 2000 raw "SET default_key skiplist_value" $'OK\r\n'
+bin/testcase 127.0.0.1 2000 raw "GET default_key" $'skiplist_value\r\n'
+```

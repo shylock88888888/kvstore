@@ -12,6 +12,11 @@ static kvs_memloop_t *rbtree_node_pool = NULL;
 static int rbtree_pool_on = 0;
 #endif
 
+/*
+ * rbtree engine 维护有序 KV，红黑树旋转和 fixup 只负责平衡结构。
+ * 模块对外仍遵循 set/get/del/mod/exist 的统一返回值约定。
+ */
+
 static int rbtree_foreach_node(kvs_rbtree_t *inst,
                                rbtree_node *node,
                                int (*cb)(const char *, const char *, const char *, void *),
@@ -53,15 +58,15 @@ rbtree_node *rbtree_successor(rbtree *T, rbtree_node *x) {
 
 void rbtree_left_rotate(rbtree *T, rbtree_node *x) {
 
-	rbtree_node *y = x->right;  // x  --> y  ,  y --> x,   right --> left,  left --> right
+	rbtree_node *y = x->right;
 
-	x->right = y->left; //1 1
-	if (y->left != T->nil) { //1 2
+	x->right = y->left;
+	if (y->left != T->nil) {
 		y->left->parent = x;
 	}
 
-	y->parent = x->parent; //1 3
-	if (x->parent == T->nil) { //1 4
+	y->parent = x->parent;
+	if (x->parent == T->nil) {
 		T->root = y;
 	} else if (x == x->parent->left) {
 		x->parent->left = y;
@@ -69,8 +74,8 @@ void rbtree_left_rotate(rbtree *T, rbtree_node *x) {
 		x->parent->right = y;
 	}
 
-	y->left = x; //1 5
-	x->parent = y; //1 6
+	y->left = x;
+	x->parent = y;
 }
 
 
@@ -98,7 +103,11 @@ void rbtree_right_rotate(rbtree *T, rbtree_node *y) {
 
 void rbtree_insert_fixup(rbtree *T, rbtree_node *z) {
 
-	while (z->parent->color == RED) { //z ---> RED
+	/*
+	 * 插入修复保持红黑树约束：根为黑色、红节点不能有红子节点、
+	 * 任一路径黑高一致。这里沿用 CLRS 的三类情况处理。
+	 */
+	while (z->parent->color == RED) {
 		if (z->parent == z->parent->parent->left) {
 			rbtree_node *y = z->parent->parent->right;
 			if (y->color == RED) {
@@ -106,7 +115,7 @@ void rbtree_insert_fixup(rbtree *T, rbtree_node *z) {
 				y->color = BLACK;
 				z->parent->parent->color = RED;
 
-				z = z->parent->parent; //z --> RED
+				z = z->parent->parent;
 			} else {
 
 				if (z == z->parent->right) {
@@ -125,7 +134,7 @@ void rbtree_insert_fixup(rbtree *T, rbtree_node *z) {
 				y->color = BLACK;
 				z->parent->parent->color = RED;
 
-				z = z->parent->parent; //z --> RED
+				z = z->parent->parent;
 			} else {
 				if (z == z->parent->left) {
 					z = z->parent;
@@ -166,7 +175,7 @@ void rbtree_insert(rbtree *T, rbtree_node *z) {
 			x = x->left;
 		} else if (z->key > x->key) {
 			x = x->right;
-		} else { //Exist
+		} else { // 已存在
 			return ;
 		}
 #endif
@@ -194,6 +203,10 @@ void rbtree_insert(rbtree *T, rbtree_node *z) {
 
 void rbtree_delete_fixup(rbtree *T, rbtree_node *x) {
 
+	/*
+	 * 删除黑节点可能破坏黑高，fixup 通过兄弟节点颜色和旋转把额外黑色
+	 * 向上转移或消除。
+	 */
 	while ((x != T->root) && (x->color == BLACK)) {
 		if (x == x->parent->left) {
 
@@ -353,106 +366,10 @@ void rbtree_traversal(rbtree *T, rbtree_node *node) {
 }
 
 
-#if 0
-
-int main() {
-
-#if ENABLE_KEY_CHAR
-
-	char* keyArray[10] = {"King", "Darren", "Mark", "Vico", "Nick", "qiuxiang", "youzi", "taozi", "123", "234"};
-	char* valueArray[10] = {"1King", "2Darren", "3Mark", "4Vico", "5Nick", "6qiuxiang", "7youzi", "8taozi", "9123", "10234"};
-
-	rbtree *T = (rbtree *)malloc(sizeof(rbtree));
-	if (T == NULL) {
-		printf("malloc failed\n");
-		return -1;
-	}
-	
-	T->nil = (rbtree_node*)malloc(sizeof(rbtree_node));
-	T->nil->color = BLACK;
-	T->root = T->nil;
-
-	rbtree_node *node = T->nil;
-	int i = 0;
-	for (i = 0;i < 10;i ++) {
-		node = (rbtree_node*)malloc(sizeof(rbtree_node));
-		
-		node->key = malloc(strlen(keyArray[i]) + 1);
-		memset(node->key, 0, strlen(keyArray[i]) + 1);
-		strcpy(node->key, keyArray[i]);
-		
-		node->value = malloc(strlen(valueArray[i]) + 1);
-		memset(node->value, 0, strlen(valueArray[i]) + 1);
-		strcpy(node->value, valueArray[i]);
-
-		rbtree_insert(T, node);
-		
-	}
-
-	rbtree_traversal(T, T->root);
-	printf("----------------------------------------\n");
-
-	for (i = 0;i < 10;i ++) {
-
-		rbtree_node *node = rbtree_search(T, keyArray[i]);
-		rbtree_node *cur = rbtree_delete(T, node);
-		free(cur);
-
-		rbtree_traversal(T, T->root);
-		printf("----------------------------------------\n");
-	}
-
-#else
-
-
-	int keyArray[20] = {24,25,13,35,23, 26,67,47,38,98, 20,19,17,49,12, 21,9,18,14,15};
-
-	rbtree *T = (rbtree *)malloc(sizeof(rbtree));
-	if (T == NULL) {
-		printf("malloc failed\n");
-		return -1;
-	}
-	
-	T->nil = (rbtree_node*)malloc(sizeof(rbtree_node));
-	T->nil->color = BLACK;
-	T->root = T->nil;
-
-	rbtree_node *node = T->nil;
-	int i = 0;
-	for (i = 0;i < 20;i ++) {
-		node = (rbtree_node*)malloc(sizeof(rbtree_node));
-		node->key = keyArray[i];
-		node->value = NULL;
-
-		rbtree_insert(T, node);
-		
-	}
-
-	rbtree_traversal(T, T->root);
-	printf("----------------------------------------\n");
-
-	for (i = 0;i < 20;i ++) {
-
-		rbtree_node *node = rbtree_search(T, keyArray[i]);
-		rbtree_node *cur = rbtree_delete(T, node);
-		free(cur);
-
-		rbtree_traversal(T, T->root);
-		printf("----------------------------------------\n");
-	}
-#endif
-
-	
-}
-
-#endif
-
-
 typedef struct _rbtree kvs_rbtree_t; 
 
 kvs_rbtree_t global_rbtree;
 
-// 5 + 2
 int kvs_rbtree_create(kvs_rbtree_t *inst) {
 
 	if (inst == NULL) return 1;
@@ -525,7 +442,7 @@ char* kvs_rbtree_get(kvs_rbtree_t *inst, char *key)  {
 
 	if (!inst || !key) return NULL;
 	rbtree_node *node = rbtree_search(inst, key);
-	if (!node) return NULL; // no exist
+	if (!node) return NULL; // 不存在
 	if (node == inst->nil) return NULL;
 
 	return node->value;
@@ -537,7 +454,7 @@ int kvs_rbtree_del(kvs_rbtree_t *inst, char *key) {
 	if (!inst || !key) return -1;
 
 	rbtree_node *node = rbtree_search(inst, key);
-	if (!node || node == inst->nil) return 1; // no exist
+	if (!node || node == inst->nil) return 1; // 不存在
 	
 	rbtree_node *cur = rbtree_delete(inst, node);
 #if ENABLE_KEY_CHAR
@@ -553,7 +470,7 @@ int kvs_rbtree_mod(kvs_rbtree_t *inst, char *key, char *value) {
 	if (!inst || !key || !value) return -1;
 
 	rbtree_node *node = rbtree_search(inst, key);
-	if (!node) return 1; // no exist
+	if (!node) return 1; // 不存在
 	if (node == inst->nil) return 1;
 	
 	char *new_value = kvs_malloc(strlen(value) + 1);
@@ -573,7 +490,7 @@ int kvs_rbtree_exist(kvs_rbtree_t *inst, char *key) {
 	if (!inst || !key) return -1;
 
 	rbtree_node *node = rbtree_search(inst, key);
-	if (!node) return 1; // no exist
+	if (!node) return 1; // 不存在
 	if (node == inst->nil) return 1;
 
 	return 0;
@@ -589,17 +506,28 @@ static int rbtree_foreach_node(kvs_rbtree_t *inst,
         return 0;
     }
 
-    rbtree_foreach_node(inst, node->left, cb, ud);
+    if (rbtree_foreach_node(inst, node->left, cb, ud) != 0) {
+        return -1;
+    }
 
 
 #if ENABLE_KEY_CHAR
-    cb("RSET", node->key, (char*)node->value, ud);
+    /*
+     * dump 时使用 RSET，恢复时 dispatcher 能明确路由回 rbtree engine。
+     */
+    if (cb("RSET", node->key, (char*)node->value, ud) != 0) {
+        return -1;
+    }
 #else
     char buf[32];
     snprintf(buf, sizeof(buf), "%d", node->key);
-    cb("RSET", buf, (char*)node->value, ud);
+    if (cb("RSET", buf, (char*)node->value, ud) != 0) {
+        return -1;
+    }
 #endif
-    rbtree_foreach_node(inst, node->right, cb, ud);
+    if (rbtree_foreach_node(inst, node->right, cb, ud) != 0) {
+        return -1;
+    }
 
     return 0;
 }
@@ -616,7 +544,7 @@ int rbtree_foreach(kvs_rbtree_t *inst,
 
 
 
-//mempool
+// 内存池
 #if USE_RBTREE_NODE_POOL
 int kvs_rbtree_pool_init(size_t prealloc) {
     rbtree_node_pool =

@@ -157,7 +157,7 @@ static char *recv_expected(int connfd, const char *expected) {
 	return buf;
 }
 
-/* Convert "CMD1|CMD2|CMD3" to CRLF-separated wire format. */
+/* 将 "CMD1|CMD2|CMD3" 转成 CRLF 分隔的网络请求格式。 */
 static char *build_batch_message(const char *msg) {
 	size_t len = strlen(msg);
 	size_t cap = len + 3;
@@ -218,7 +218,7 @@ static int is_length_cmd_token(const char *cmd) {
 		   strcmp(cmd, "HMOD") == 0 || strcmp(cmd, "SMOD") == 0;
 }
 
-/* Encode one logical command according to the server's length protocol rules. */
+/* 按服务端 length protocol 规则编码一条逻辑命令。 */
 static char *build_wire_message(const char *msg) {
 	if (!msg) return NULL;
 
@@ -274,7 +274,7 @@ static char *build_wire_message(const char *msg) {
 static void run_case(int connfd, const char *msg, const char *expected, const char *case_name) {
 	char *wire = build_wire_message(msg);
 	if (!wire) {
-		printf("==> FAILED -> %s, build message failed\n", case_name);
+		printf("==> FAILED -> %s, 构造消息失败\n", case_name);
 		exit(1);
 	}
 
@@ -283,7 +283,7 @@ static void run_case(int connfd, const char *msg, const char *expected, const ch
 
 	char *result = recv_expected(connfd, expected);
 	if (!result) {
-		printf("==> FAILED -> %s, recv failed\n", case_name);
+		printf("==> FAILED -> %s, 接收响应失败\n", case_name);
 		exit(1);
 	}
 
@@ -309,7 +309,7 @@ static const char *normalize_exist_expected(const char *expected) {
 static void run_exists_query(int connfd, const char *key, const char *expected) {
 	char line[256];
 	if (!key) {
-		printf("invalid exists arguments\n");
+		printf("exists 参数无效\n");
 		exit(1);
 	}
 
@@ -322,7 +322,7 @@ static void run_exists_query(int connfd, const char *key, const char *expected) 
 
 	char *wire = build_wire_message(line);
 	if (!wire) {
-		printf("==> FAILED -> EXISTS-QUERY, build message failed\n");
+		printf("==> FAILED -> EXISTS-QUERY, 构造消息失败\n");
 		exit(1);
 	}
 	send_msg(connfd, wire, (int)strlen(wire));
@@ -330,7 +330,7 @@ static void run_exists_query(int connfd, const char *key, const char *expected) 
 
 	char *result = recv_until_idle(connfd, 1000);
 	if (!result) {
-		printf("==> FAILED -> EXISTS-QUERY, recv failed\n");
+		printf("==> FAILED -> EXISTS-QUERY, 接收响应失败\n");
 		exit(1);
 	}
 	printf("%s", result);
@@ -339,7 +339,7 @@ static void run_exists_query(int connfd, const char *key, const char *expected) 
 
 static void run_raw_query(int connfd, const char *command, const char *expected) {
 	if (!command) {
-		printf("invalid raw command\n");
+		printf("raw 命令无效\n");
 		exit(1);
 	}
 
@@ -350,7 +350,7 @@ static void run_raw_query(int connfd, const char *command, const char *expected)
 
 	char *wire = build_wire_message(command);
 	if (!wire) {
-		printf("==> FAILED -> RAW-QUERY, build message failed\n");
+		printf("==> FAILED -> RAW-QUERY, 构造消息失败\n");
 		exit(1);
 	}
 	send_msg(connfd, wire, (int)strlen(wire));
@@ -358,7 +358,7 @@ static void run_raw_query(int connfd, const char *command, const char *expected)
 
 	char *result = recv_until_idle(connfd, 1000);
 	if (!result) {
-		printf("==> FAILED -> RAW-QUERY, recv failed\n");
+		printf("==> FAILED -> RAW-QUERY, 接收响应失败\n");
 		exit(1);
 	}
 	printf("%s", result);
@@ -405,7 +405,7 @@ static void run_basic_crud_suite(int connfd,
 }
 
 static void run_array_basic(int connfd) {
-	run_basic_crud_suite(connfd, "", "ARRAY-BASIC", "Teacher", "King", "Darren");
+	run_basic_crud_suite(connfd, "A", "ARRAY-BASIC", "Teacher", "King", "Darren");
 }
 
 static void run_rbtree_basic(int connfd) {
@@ -420,7 +420,7 @@ static void run_skiplist_basic(int connfd) {
 	run_basic_crud_suite(connfd, "S", "SKIPLIST-BASIC", "Teacher", "King", "Darren");
 }
 
-/* Cover sequential insertions for the array engine. */
+/* 覆盖 array engine 的连续插入场景。 */
 static void run_array_extended(int connfd) {
 	static const char *keys[] = {
 		"Student1", "Student2", "Student3", "Student4", "Student5",
@@ -435,7 +435,7 @@ static void run_array_extended(int connfd) {
 
 	char cmd[256];
 	for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-		snprintf(cmd, sizeof(cmd), "SET %s %s", keys[i], values[i]);
+		snprintf(cmd, sizeof(cmd), "ASET %s %s", keys[i], values[i]);
 		run_case(connfd, cmd, "OK\r\n", "ARRAY-EXTENDED");
 	}
 }
@@ -564,11 +564,11 @@ static int connect_tcpserver(const char *ip, unsigned short port) {
 }
 
 static void print_usage(const char *prog) {
-	printf("Usage:\n");
+	printf("用法：\n");
 	printf("  %s <ip> <port> <mode>\n", prog);
 	printf("  %s <ip> <port> exists <key> [exist|no-exist]\n", prog);
 	printf("  %s <ip> <port> raw <command> [expected]\n", prog);
-	printf("Modes:\n");
+	printf("模式：\n");
 	for (size_t i = 0; i < sizeof(g_modes) / sizeof(g_modes[0]); i++) {
 		printf("  %d | %-18s %s\n", g_modes[i].id, g_modes[i].name, g_modes[i].desc);
 	}

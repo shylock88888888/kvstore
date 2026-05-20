@@ -3,7 +3,10 @@
 #include "kvstore.h"
 
 
-// singleton
+/*
+ * array engine 使用固定大小数组保存 KV，适合最简单的功能验证路径。
+ * 该模块只维护自身数据结构，不负责协议解析、WAL 或网络 I/O。
+ */
 
 kvs_array_t global_array = {0};
 
@@ -46,7 +49,7 @@ void kvs_array_destory(kvs_array_t *inst) {
 
 
 /*
- * @return: <0, error; =0, success; >0, exist
+ * 返回值：<0 表示错误；=0 表示成功；>0 表示已存在
  */
 
 int kvs_array_set(kvs_array_t *inst, char *key, char *value) {
@@ -56,7 +59,7 @@ int kvs_array_set(kvs_array_t *inst, char *key, char *value) {
 
 	char *str = kvs_array_get(inst, key);
 	if (str) {
-		return 1; // 
+		return 1;
 	}
 
 	char *kcopy = kvs_malloc(strlen(key) + 1);
@@ -112,7 +115,7 @@ char* kvs_array_get(kvs_array_t *inst, char *key) {
 
 
 /*
- * @return < 0, error;  =0,  success; >0, no exist
+ * 返回值：<0 表示错误；=0 表示成功；>0 表示不存在
  */
 
 int kvs_array_del(kvs_array_t *inst, char *key) {
@@ -150,13 +153,13 @@ int kvs_array_del(kvs_array_t *inst, char *key) {
 
 
 /*
- * @return : < 0, error; =0, success; >0, no exist 
+ * 返回值：<0 表示错误；=0 表示成功；>0 表示不存在
  */
 
 int kvs_array_mod(kvs_array_t *inst, char *key, char *value) {
 
 	if (inst == NULL || key == NULL || value == NULL) return -1;
-// error: > 1024
+// array 为空，返回一个非 0 值表示 key 不存在
 	if (inst->total == 0) {
 		return KVS_ARRAY_SIZE;
 	}
@@ -188,7 +191,7 @@ int kvs_array_mod(kvs_array_t *inst, char *key, char *value) {
 
 
 /*
- * @return 0: exist, 1: no exist
+ * 返回值：0 表示存在；1 表示不存在
  */
 int kvs_array_exist(kvs_array_t *inst, char *key) {
 
@@ -196,7 +199,7 @@ int kvs_array_exist(kvs_array_t *inst, char *key) {
 	
 	char *str = kvs_array_get(inst, key);
 	if (!str) {
-		return 1; // 
+		return 1;
 	}
 	return 0;
 }
@@ -204,12 +207,17 @@ int kvs_array_exist(kvs_array_t *inst, char *key) {
 int array_foreach(kvs_array_t *inst,kvs_foreach_cb cb, void *ud) {
     if (!cb) return -1;
 
+    /*
+     * dump 时使用 ASET，恢复时 dispatcher 能明确路由回 array engine。
+     */
     for (int i = 0; i < inst->total; i++) {
         if (inst->table[i].key != NULL) {
-            cb("SET",
-               inst->table[i].key,
-               inst->table[i].value,
-               ud);
+            if (cb("ASET",
+                   inst->table[i].key,
+                   inst->table[i].value,
+                   ud) != 0) {
+                return -1;
+            }
         }
     }
     return 0;

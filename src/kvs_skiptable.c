@@ -9,6 +9,10 @@
 
 kvs_skiplist_t global_skiplist;
 
+/*
+ * skiplist engine 通过有序多级链表保存 KV。随机层高只影响性能分布，
+ * 不影响协议层和 dispatcher 的命令语义。
+ */
 
 
 static int randomLevel() {
@@ -108,7 +112,7 @@ int kvs_skiplist_set(kvs_skiplist_t *sl, char *key, char *value) {
 
     current = current->forward[0];
 
-    // key exists → return 1 (not modify as SET)
+    // SET 不覆盖已有 key，保持与其他 engine 一致。
     if (current && strcmp(current->key, key) == 0) {
         return 1;
     }
@@ -168,7 +172,7 @@ int kvs_skiplist_del(kvs_skiplist_t *sl, char *key) {
     current = current->forward[0];
 
     if (!current || strcmp(current->key, key) != 0)
-        return 1; // not exist
+        return 1; // 不存在
 
     for (int i = 0; i <= sl->level; i++) {
         if (update[i]->forward[i] != current)
@@ -204,7 +208,7 @@ int kvs_skiplist_mod(kvs_skiplist_t *sl, char *key, char *value) {
     current = current->forward[0];
 
     if (!current || strcmp(current->key, key) != 0)
-        return 1; // no exist
+        return 1; // 不存在
 
     char *new_value = kvs_malloc(strlen(value) + 1);
     if (!new_value) return -2;
@@ -230,10 +234,15 @@ int skiplist_foreach(
 ) {
     if (!sl || !cb) return -1;
 
+    /*
+     * dump 时使用 SSET，恢复时 dispatcher 能明确路由回 skiplist engine。
+     */
     kvs_skiplist_node_t *node = sl->header->forward[0];
 
     while (node) {
-        cb("SSET", node->key, node->value, ud);
+        if (cb("SSET", node->key, node->value, ud) != 0) {
+            return -1;
+        }
         node = node->forward[0];
     }
 

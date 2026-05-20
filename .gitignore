@@ -1,15 +1,19 @@
 # Build outputs
 bin/*
 !bin/.gitkeep
+bin/obj/
 *.o
 *.obj
+*.out
 *.exe
 
 # Runtime data
 data/*
 !data/.gitkeep
+data/wal.log
+data/snapshot.db
+data/runtime.log
 *.log
-snapshot.db
 
 # Editor and OS files
 .vscode/

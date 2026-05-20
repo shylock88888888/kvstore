@@ -1,66 +1,46 @@
 #include <stdio.h>
-#include <string.h>
-#include <ctype.h>
-#include <stdlib.h>
-
-//#include "snapshot.h"
+#include "engine.h"
 #include "kvstore.h"
 
-// enter SET key value
-static int escape_value(const char *src, char *dst, size_t dst_size) {
-    size_t di = 0;
-    for (size_t si = 0; src[si] != '\0'; si++) {
-        if (di + 2 >= dst_size) break;
-        if (src[si] == '\\') {
-            dst[di++] = '\\';
-            dst[di++] = '\\';
-        } else if (src[si] == '\n') {
-            dst[di++] = '\\';
-            dst[di++] = 'n';
-        } else if (src[si] == '\r') {
-            dst[di++] = '\\';
-            dst[di++] = 'r';
-        } else {
-            dst[di++] = src[si];
-        }
-    }
-    dst[di] = '\0';
-    return (int)di;
-}
-
-static int is_number_str(const char *s) {
-    if (!s || !*s) return 0;
-    while (*s) {
-        if (!isdigit((unsigned char)*s)) return 0;
-        s++;
-    }
-    return 1;
-}
-
-static int snapshot_cb(const char *cmd, const char *key, const char *value, void *ud) {
-    FILE *fp = (FILE *)ud;
-
-    if (!fp || !cmd || !key || !value) return -1;
-
-    size_t vlen = strlen(value);
-    fprintf(fp, "%s %s %zu\r\n", cmd, key, vlen);
-    if (vlen > 0) {
-        fwrite(value, 1, vlen, fp);
-    }
-    fwrite("\r\n", 1, 2, fp);
-    return 0;
-}
+/*
+ * Snapshot 保存所有 engine 的稳定视图。写入先落到临时文件，再 rename 覆盖目标，
+ * 避免进程中断时留下半个 snapshot 文件。
+ */
 
 int snapshot_save(const char *path) {
+    int ret = 0;
+    char tmp_path[4096];
 
-    FILE *fp = fopen(path, "wb");
+    if (!path || snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path) >= (int)sizeof(tmp_path)) {
+        return -1;
+    }
+
+    FILE *fp = fopen(tmp_path, "wb");
     if (!fp) {
         return -1;
     }
 
-    kvs_foreach(snapshot_cb, fp);
+    ret = kvs_engine_dump_all(fp);
+    if (ret == 0 && fflush(fp) != 0) {
+        ret = -1;
+    }
+    if (fclose(fp) != 0) {
+        ret = -1;
+    }
 
-    fclose(fp);
+    if (ret != 0) {
+        remove(tmp_path);
+        return -1;
+    }
+
+    /*
+     * 只有完整 dump 和 flush 都成功后才替换旧快照。rename 成功后再清空 WAL，
+     * 保证 snapshot + WAL 至少能覆盖最近一次持久化后的写入。
+     */
+    if (rename(tmp_path, path) != 0) {
+        remove(tmp_path);
+        return -1;
+    }
 
     wal_reset();
 
@@ -68,69 +48,13 @@ int snapshot_save(const char *path) {
 }
 
 int snapshot_load(const char *path) {
+    /*
+     * 首次启动没有 Snapshot 是正常状态，调用方继续回放 WAL 即可。
+     */
     FILE *fp = fopen(path, "rb");
     if (!fp) return 0;
 
-    char line[4096];
-    char resp[1024];
-    while (fgets(line, sizeof(line), fp)) {
-        size_t len = strlen(line);
-        while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
-            line[--len] = '\0';
-        }
-        if (len == 0) continue;
-
-        char line_copy[4096];
-        memcpy(line_copy, line, len + 1);
-        char *cmd = strtok(line_copy, " ");
-        char *key = strtok(NULL, " ");
-        char *len_str = strtok(NULL, " ");
-        char *extra = strtok(NULL, " ");
-
-        if (cmd && key && len_str && !extra && is_number_str(len_str)) {
-            size_t vlen = (size_t)strtoul(len_str, NULL, 10);
-            char *value = (char *)malloc(vlen + 1);
-            if (!value) break;
-            size_t readn = fread(value, 1, vlen, fp);
-            if (readn < vlen) {
-                free(value);
-                break;
-            }
-            value[vlen] = '\0';
-
-            int c = fgetc(fp);
-            if (c == '\r') {
-                int c2 = fgetc(fp);
-                if (c2 != '\n' && c2 != EOF) ungetc(c2, fp);
-            } else if (c != '\n' && c != EOF) {
-                ungetc(c, fp);
-            }
-
-            size_t esc_size = vlen * 2 + 1;
-            char *esc = (char *)malloc(esc_size);
-            if (!esc) {
-                free(value);
-                break;
-            }
-            escape_value(value, esc, esc_size);
-
-            size_t line_size = strlen(cmd) + strlen(key) + strlen(esc) + 4;
-            char *one = (char *)malloc(line_size);
-            if (!one) {
-                free(value);
-                free(esc);
-                break;
-            }
-            snprintf(one, line_size, "%s %s %s", cmd, key, esc);
-            kvs_protocol_wal(one, (int)strlen(one), resp);
-
-            free(one);
-            free(esc);
-            free(value);
-        } else {
-            kvs_protocol_wal(line, (int)len, resp);
-        }
-    }
+    int ret = kvs_engine_load_all(fp);
     fclose(fp);
-    return 0;
+    return ret;
 }

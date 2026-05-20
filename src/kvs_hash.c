@@ -10,16 +10,13 @@
 #include "kvstore.h"
 
 
-// Key, Value --> 
-// Modify 
-
-
-
 kvs_hash_t global_hash;
 
 
-//Connection 
-// 'C' + 'o' + 'n'
+/*
+ * hash engine 使用固定桶数组和链地址法处理冲突。该实现不做内部加锁，
+ * 当前假设上层网络后端在单线程事件循环或协程串行上下文中调用。
+ */
 static int _hash(char *key, int size) {
 
 	if (!key) return -1;
@@ -72,7 +69,6 @@ hashnode_t *_create_node(char *key, char *value) {
 }
 
 
-//
 int kvs_hash_create(kvs_hash_t *hash) {
 
 	if (!hash) return -1;
@@ -87,7 +83,6 @@ int kvs_hash_create(kvs_hash_t *hash) {
 	return 0;
 }
 
-// 
 void kvs_hash_destory(kvs_hash_t *hash) {
 
 	if (!hash) return;
@@ -96,7 +91,7 @@ void kvs_hash_destory(kvs_hash_t *hash) {
 	for (i = 0;i < hash->max_slots;i ++) {
 		hashnode_t *node = hash->nodes[i];
 
-		while (node != NULL) { // error
+		while (node != NULL) {
 
 			hashnode_t *tmp = node;
 			node = node->next;
@@ -114,24 +109,22 @@ void kvs_hash_destory(kvs_hash_t *hash) {
 	
 }
 
-// 5 + 2
-
-// mp
 int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 
 	if (!hash || !key || !value) return -1;
 
 	int idx = _hash(key, MAX_TABLE_SIZE);
 
+	/*
+	 * SET 不覆盖已有 key，保持与 dispatcher 中 EXIST 响应的语义一致。
+	 */
 	hashnode_t *node = hash->nodes[idx];
-#if 1
 	while (node != NULL) {
-		if (strcmp(node->key, key) == 0) { // exist
+		if (strcmp(node->key, key) == 0) {
 			return 1;
 		}
 		node = node->next;
 	}
-#endif
 
 	hashnode_t *new_node = _create_node(key, value);
 	if (!new_node) return -2;
@@ -207,8 +200,8 @@ int kvs_hash_del(kvs_hash_t *hash, char *key) {
 	int idx = _hash(key, MAX_TABLE_SIZE);
 
 	hashnode_t *head = hash->nodes[idx];
-	if (head == NULL) return 1; // noexist
-	// head node
+	if (head == NULL) return 1; // 不存在
+	// 先检查头节点
 	if (strcmp(head->key, key) == 0) {
 		hashnode_t *tmp = head->next;
 		hash->nodes[idx] = tmp;
@@ -224,7 +217,7 @@ int kvs_hash_del(kvs_hash_t *hash, char *key) {
 
 	hashnode_t *cur = head;
 	while (cur->next != NULL) {
-		if (strcmp(cur->next->key, key) == 0) break; // search node
+		if (strcmp(cur->next->key, key) == 0) break; // 找到目标节点
 		
 		cur = cur->next;
 	}
@@ -257,50 +250,23 @@ int kvs_hash_exist(kvs_hash_t *hash, char *key) {
 	
 }
 
-#if 0
-int main() {
-
-	kvs_hash_create(&hash);
-
-	kvs_hash_set(&hash, "Teacher1", "King");
-	kvs_hash_set(&hash, "Teacher2", "Darren");
-	kvs_hash_set(&hash, "Teacher3", "Mark");
-	kvs_hash_set(&hash, "Teacher4", "Vico");
-	kvs_hash_set(&hash, "Teacher5", "Nick");
-
-	char *value1 = kvs_hash_get(&hash, "Teacher1");
-	printf("Teacher1 : %s\n", value1);
-
-	int ret = kvs_hash_mod(&hash, "Teacher1", "King1");
-	printf("mode Teacher1 ret : %d\n", ret);
-	
-	char *value2 = kvs_hash_get(&hash, "Teacher1");
-	printf("Teacher2 : %s\n", value1);
-
-	ret = kvs_hash_del(&hash, "Teacher1");
-	printf("delete Teacher1 ret : %d\n", ret);
-
-	ret = kvs_hash_exist(&hash, "Teacher1");
-	printf("Exist Teacher1 ret : %d\n", ret);
-
-	kvs_hash_destory(&hash);
-
-	return 0;
-}
-
-#endif
 int hash_foreach(kvs_hash_t *hash,
                      int (*cb)(const char *cmd, const char *key, const char *value, void *ud),
                      void *ud)
 {
     if (!hash || !cb) return -1;
 
+    /*
+     * dump 时使用 HSET，恢复时 dispatcher 能明确路由回 hash engine。
+     */
     for (int i = 0; i < hash->max_slots; i++) {
 
         hashnode_t *node = hash->nodes[i];
 
         while (node != NULL) {
-            cb("HSET", node->key, node->value, ud);
+            if (cb("HSET", node->key, node->value, ud) != 0) {
+                return -1;
+            }
             node = node->next;
         }
     }

@@ -1,10 +1,16 @@
 #include "kvstore.h"
+#include "error.h"
 
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/*
+ * memloop 提供可选的固定块内存池和全局分配统计。当前数据结构默认仍可走
+ * kvs_malloc/kvs_free，内存池主要用于后续热点节点类型的分配优化。
+ */
 
 static atomic_ulong g_malloc_cnt = 0;
 static atomic_ulong g_free_cnt = 0;
@@ -51,6 +57,10 @@ void *kvs_malloc(size_t size) {
     if (header) {
         void *ptr = NULL;
 
+        /*
+         * 在用户指针前放置 header，用于统计 live bytes，并在 free 时识别
+         * 非 kvs_malloc 分配的指针。
+         */
         header->magic = KVS_ALLOC_MAGIC;
         header->reserved = 0;
         header->size = size;
@@ -74,7 +84,7 @@ void kvs_free(void *ptr) {
 
     header = ((kvs_alloc_header_t *)ptr) - 1;
     if (header->magic != KVS_ALLOC_MAGIC) {
-        fprintf(stderr, "[allocator] invalid free ignored\n");
+        kvs_log_warn("allocator", "忽略无效 free");
         return;
     }
 
@@ -139,6 +149,9 @@ static int memloop_expand(kvs_memloop_t *pool) {
     atomic_fetch_add(&g_pool_expand_cnt, 1);
     atomic_fetch_add(&g_pool_chunk_bytes_total, pool->stride * (size_t)n);
 
+    /*
+     * 扩容时一次申请连续 chunk，再切成固定大小块挂到 freelist，减少频繁 malloc。
+     */
     for (int i = 0; i < n; i++) {
         memloop_block_header_t *header =
             (memloop_block_header_t *)(chunk + (size_t)i * pool->stride);
@@ -178,9 +191,8 @@ void kvs_memloop_destroy(kvs_memloop_t *pool) {
     }
 
     if (pool->total_blocks != pool->free_blocks) {
-        fprintf(stderr,
-                "[memloop] destroy with %lu leaked blocks\n",
-                pool->total_blocks - pool->free_blocks);
+        kvs_log_warn("memloop", "destroy with %lu leaked blocks",
+                     pool->total_blocks - pool->free_blocks);
     }
 
     for (int i = 0; i < pool->chunk_count; i++) {
@@ -236,11 +248,11 @@ void kvs_memloop_free(kvs_memloop_t *pool, void *ptr) {
 
     header = ((memloop_block_header_t *)ptr) - 1;
     if (header->magic != KVS_MEMLOOP_MAGIC || header->owner != pool) {
-        fprintf(stderr, "[memloop] invalid free ignored\n");
+        kvs_log_warn("memloop", "忽略无效 free");
         return;
     }
     if (!header->in_use) {
-        fprintf(stderr, "[memloop] double free ignored\n");
+        kvs_log_warn("memloop", "double free ignored");
         return;
     }
 

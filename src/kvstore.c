@@ -10,7 +10,14 @@
 #include "engine.h"
 #include "protocol.h"
 #include "dispatcher.h"
-//#include "snapshot.h"
+#include "error.h"
+
+/*
+ * kvstore.c 是进程启动和核心协议入口：
+ * 初始化 engine、加载 Snapshot、回放 WAL，并按编译参数选择 Reactor/Proactor/NtyCo
+ * 网络后端。网络后端只拿到 kvs_protocol 这个统一入口。
+ */
+
 node_role_t server_role = ROLE_MASTER;
 static const kvs_engine_t *g_default_engine = NULL;
 
@@ -29,8 +36,8 @@ static int kvs_set_default_engine(const char *engine_name) {
     const kvs_engine_t *engine = kvs_engine_get(name);
 
     if (!engine) {
-        fprintf(stderr, "invalid engine: %s\n", name);
-        fprintf(stderr, "supported engines: array, rbtree, hash, skiplist\n");
+        kvs_log_error("main", "无效 engine: %s", name);
+        kvs_log_error("main", "支持的 engine: array, rbtree, hash, skiplist");
         return -1;
     }
 
@@ -45,10 +52,9 @@ static const kvs_engine_t *kvs_get_default_engine(void) {
 
     return g_default_engine;
 }
-//wal-start
-
 #define WAL_FILENAME "wal.log"
 #define WAL_EABLE 1
+
 static int replay_cb(const char *msg) {
     size_t len = strlen(msg);
     char *buf = (char *)malloc(len + 1);
@@ -57,9 +63,16 @@ static int replay_cb(const char *msg) {
     }
     memcpy(buf, msg, len + 1);
     char resp[1024] = {0};
+    /*
+     * WAL 回放走 protocol/dispatcher，不直接调用具体 engine，保证恢复语义和
+     * 客户端写入语义一致。
+     */
     int ret = kvs_protocol_wal(buf, (int)len, resp);
     free(buf);
-    return ret;
+    if (ret <= 0 || kvs_resp_is_error(resp)) {
+        return -1;
+    }
+    return 0;
 }
 
 
@@ -67,8 +80,6 @@ static int replay_cb(const char *msg) {
 
 
 
-
-//wal-end
 
 #if ENABLE_ARRAY
 extern kvs_array_t global_array;
@@ -87,10 +98,7 @@ extern kvs_skiplist_t global_skiplist;
 #endif
 
 
-//snapshot-start
-
 int kvs_foreach(kvs_foreach_cb cb, void *ud) {
-//success=0
 #if ENABLE_ARRAY
 	if(array_foreach(&global_array, cb, ud)){
 		return -1;
@@ -115,6 +123,10 @@ return 0;
 }
 
 int kvs_reset_all_state(void) {
+/*
+ * RESETALL 用于复制全量同步前清空 slave 状态。这里重新创建所有 engine，
+ * 保证后续 master dump 记录应用到干净状态上。
+ */
 #if ENABLE_ARRAY
 	kvs_array_destory(&global_array);
 	memset(&global_array, 0, sizeof(kvs_array_t));
@@ -138,26 +150,15 @@ int kvs_reset_all_state(void) {
 	return 0;
 }
 
-//snapshot-end
-
-// SET Key Value
-// command.key : Key
-// command.value : Value
-int kvs_filter_protocol(command_t *command, char *response) {
-	return kvs_dispatch_command(command, kvs_get_default_engine(), response, BUFFER_LENGTH);
+static int kvs_execute_command(command_t *command, char *response, request_source_t source) {
+	return kvs_dispatch_command_from(command, kvs_get_default_engine(), response, BUFFER_LENGTH, source);
 }
-/*
- * msg: request message
- * length: length of request message
- * response: need to send
- * @return : length of response
- */
 
-int kvs_protocol(char *msg, int length, char *response) {  //
+int kvs_filter_protocol(command_t *command, char *response) {
+	return kvs_execute_command(command, response, REQUEST_FROM_CLIENT);
+}
+int kvs_protocol(char *msg, int length, char *response) {
 	
-// SET Key Value
-// GET Key
-// DEL Key
 	if (msg == NULL || length <= 0 || response == NULL) return -1;
 
 	response[0] = '\0';
@@ -201,6 +202,10 @@ int kvs_protocol(char *msg, int length, char *response) {  //
 
 		if (nl && is_length_command) {
 			int value_start = (int)(nl - msg) + 1;
+			/*
+			 * length-style 命令必须等 value 全部到齐才执行；否则 value 中的换行
+			 * 或二进制内容会被误拆成多条普通命令。
+			 */
 			if (value_start + vlen > length) break;
 
 			one_len = kvs_protocol_len(length_command.name, length_command.key, msg + value_start, vlen, local_resp);
@@ -211,18 +216,25 @@ int kvs_protocol(char *msg, int length, char *response) {  //
 			}
 		} else {
 			command_t command;
+			char wal_line[BUFFER_LENGTH];
+			memcpy(wal_line, header, header_len + 1);
 			int parse_ret = protocol_parse_command(header, &command);
 			if (parse_ret == -1) return -1;
 
-			if (command.token_count > 0 && protocol_command_is_write(command.type)) {
-				int ret1 = wal_append(header);
+			one_len = kvs_execute_command(&command, local_resp, REQUEST_FROM_CLIENT);
+			/*
+			 * 只有客户端来源的成功写命令写 WAL。读命令、非法命令以及回放来源
+			 * 都不能再次写 WAL，避免日志膨胀或恢复循环。
+			 */
+			if (command.token_count > 0 &&
+			    protocol_command_is_write(command.type) &&
+			    kvs_resp_is_ok(local_resp, one_len)) {
+				int ret1 = wal_append(wal_line);
 				if (ret1 != 0) {
-					printf("wal_append have problems!");
+					kvs_log_error("wal", "WAL 写入失败");
 					return -1;
 				}
 			}
-
-			one_len = kvs_filter_protocol(&command, local_resp);
 
 			if (nl) {
 				offset = (int)(nl - msg) + 1;
@@ -249,32 +261,31 @@ int kvs_protocol(char *msg, int length, char *response) {  //
 
 	return resp_len;
 }
-/*
- * msg: request message
- * length: length of request message
- * response: need to send
- * @return : length of response
- */
-
-int kvs_protocol_wal(char *msg, int length, char *response) {  //
+static int kvs_protocol_apply(char *msg, int length, char *response, request_source_t source) {
 	
-// SET Key Value
-// GET Key
-// DEL Key
 	if (msg == NULL || length <= 0 || response == NULL) return -1;
-
-	//printf("recv %d : %s\n", length, msg);
 
 	command_t command;
 	int parse_ret = protocol_parse_command(msg, &command);
 	if (parse_ret == -1) return -1;
 
-	//memcpy(response, msg, length);
-
-	int ret=kvs_filter_protocol(&command, response);
+	int ret=kvs_execute_command(&command, response, source);
 	return ret;
 }
-int kvs_protocol_len(const char *cmd, const char *key, const char *value, int vlen, char *response) {
+
+int kvs_protocol_wal(char *msg, int length, char *response) {
+	return kvs_protocol_apply(msg, length, response, REQUEST_FROM_WAL);
+}
+
+int kvs_protocol_snapshot(char *msg, int length, char *response) {
+	return kvs_protocol_apply(msg, length, response, REQUEST_FROM_SNAPSHOT);
+}
+
+int kvs_protocol_replication(char *msg, int length, char *response) {
+	return kvs_protocol_apply(msg, length, response, REQUEST_FROM_REPLICATION);
+}
+
+int kvs_protocol_len_from(const char *cmd, const char *key, const char *value, int vlen, char *response, request_source_t source) {
     if (!cmd || !key || !value || !response || vlen < 0) return -1;
     char *tmp = (char *)malloc((size_t)vlen + 1);
     if (!tmp) return -1;
@@ -287,6 +298,10 @@ int kvs_protocol_len(const char *cmd, const char *key, const char *value, int vl
         free(tmp);
         return -1;
     }
+    /*
+     * length-style value 在真正执行前转换回普通命令形式；写 WAL 时保存转义后
+     * 的单行命令，回放时由 protocol_parse_command 还原。
+     */
     protocol_escape_value(tmp, esc, esc_size);
 
     size_t line_size = strlen(cmd) + strlen(key) + strlen(esc) + 4;
@@ -298,15 +313,27 @@ int kvs_protocol_len(const char *cmd, const char *key, const char *value, int vl
     }
     snprintf(line, line_size, "%s %s %s", cmd, key, esc);
 
-    if (protocol_command_is_write(protocol_command_type(cmd))) {
-        wal_append(line);
+    int ret = kvs_protocol_apply(line, (int)strlen(line), response, source);
+    if (source == REQUEST_FROM_CLIENT &&
+        protocol_command_is_write(protocol_command_type(cmd)) &&
+        kvs_resp_is_ok(response, ret)) {
+        if (wal_append(line) != 0) {
+            kvs_log_error("wal", "WAL 写入失败");
+            free(tmp);
+            free(esc);
+            free(line);
+            return -1;
+        }
     }
-    int ret = kvs_protocol_wal(line, (int)strlen(line), response);
 
     free(tmp);
     free(esc);
     free(line);
     return ret;
+}
+
+int kvs_protocol_len(const char *cmd, const char *key, const char *value, int vlen, char *response) {
+	return kvs_protocol_len_from(cmd, key, value, vlen, response, REQUEST_FROM_CLIENT);
 }
 
 
@@ -358,10 +385,10 @@ void dest_kvengine(void) {
 
 void signal_handler(int sig) {
     (void)sig;
-    printf("\n[Signal] Caught SIGINT, saving snapshot...\n");
+    kvs_log_info("signal", "收到退出信号，正在保存 Snapshot...");
 	
     snapshot_save("snapshot.db");
-    printf("[Signal] Snapshot saved. Exiting.\n");
+    kvs_log_info("signal", "Snapshot 已保存，服务退出。");
     fflush(stdout);
 	dest_kvengine(); 
 	kvs_alloc_stat_dump();
@@ -369,7 +396,7 @@ void signal_handler(int sig) {
 }
 
 static void print_usage(const char *prog) {
-	printf("Usage:\n");
+	printf("用法：\n");
 	printf("  %s <port> [engine]\n", prog);
 	printf("  %s <port> master [engine]\n", prog);
 	printf("  %s <master_ip> <master_port> slave [engine]\n", prog);
@@ -426,8 +453,6 @@ static int parse_server_args(int argc, char *argv[], int *port, char **ip, char 
 
 	return -1;
 }
-//./kvstore 2000 master
-//./kvstore 192.168.9.128 2000 slave
 int main(int argc, char *argv[]) {
 	signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
@@ -439,16 +464,16 @@ int main(int argc, char *argv[]) {
 		return 1;
 	}
 
-	printf("role: %s\n", server_role == ROLE_MASTER ? "master" : "slave");
-	printf("port: %d\n", port);
+	kvs_log_info("main", "角色: %s", server_role == ROLE_MASTER ? "master" : "slave");
+	kvs_log_info("main", "端口: %d", port);
 	if (ip) {
-		printf("master_ip: %s\n", ip);
+		kvs_log_info("main", "master_ip: %s", ip);
 	}
 	if (kvs_set_default_engine(engine_name) != 0) {
 		print_usage(argv[0]);
 		return 1;
 	}
-	printf("default engine: %s\n", g_default_engine->name);
+	kvs_log_info("main", "默认 engine: %s", g_default_engine->name);
 #if ENABLE_RBTREE && USE_RBTREE_NODE_POOL
 		kvs_rbtree_pool_init(1024);
 		kvs_rbtree_pool_enable(1);
@@ -456,20 +481,34 @@ int main(int argc, char *argv[]) {
 
 	init_kvengine();
 
-	printf("Loading snapshot...\n");
+	kvs_log_info("snapshot", "正在加载 Snapshot...");
+	/*
+	 * 启动恢复顺序固定为 Snapshot -> WAL。Snapshot 提供基线状态，WAL 追加
+	 * 最近一次快照后的成功写命令。
+	 */
 	snapshot_load("snapshot.db");
-	printf("Loading snapshot success\n");
+	kvs_log_info("snapshot", "Snapshot 加载完成");
 
-	printf("Replaying WAL...\n");
+	kvs_log_info("wal", "正在回放 WAL...");
 	wal_init("wal.log");
-	wal_replay(replay_cb);
-	printf("WAL replay success\n");
+	int wal_replay_ret = wal_replay(replay_cb);
+	if (wal_replay_ret < 0) {
+		kvs_log_error("wal", "WAL 回放失败");
+		return 1;
+	}
+	if (wal_replay_ret > 0) {
+		kvs_log_warn("wal", "WAL 回放完成，存在已跳过的坏记录");
+	} else {
+		kvs_log_info("wal", "WAL 回放成功");
+	}
 	
 	
 #if (NETWORK_SELECT == NETWORK_REACTOR)
-		//reactor_start(port, kvs_protocol); 
+	/*
+	 * 三种网络后端共享同一个 kvs_protocol 入口，保持协议和存储行为一致。
+	 */
 		if (server_role == ROLE_MASTER) {
-				printf("reactor_start_master start...\n");
+				kvs_log_info("reactor", "启动 Reactor master...");
     			reactor_start_master(port, kvs_protocol);
 
 			} else if (server_role == ROLE_SLAVE) {

@@ -3,8 +3,14 @@
 #include <stdlib.h>
 
 #include "kvstore.h"
+#include "error.h"
 
 #define PATH_MAX_WAL 100
+
+/*
+ * WAL 只记录已经成功执行的写命令。启动时通过 protocol/dispatcher 回放，
+ * 保证恢复路径和客户端写入路径一致，不在 WAL 层直接操作具体 engine。
+ */
 
 static char g_wal_path[PATH_MAX_WAL] = {0};
 
@@ -38,6 +44,10 @@ static int wal_readline(FILE *fp, char **buf, size_t *cap) {
         if (ch == '\n') {
             break;
         }
+        /*
+         * WAL 以行为单位回放，兼容 CRLF 和 LF。value 中的换行由 protocol
+         * 转义处理，不能在这里解释业务语义。
+         */
         if (ch == '\r') {
             continue;
         }
@@ -83,6 +93,10 @@ int wal_append(const char *line) {
         return -3;
     }
 
+    /*
+     * 每条写命令追加后立即 fflush，降低进程崩溃时丢失已确认写的概率。
+     * 当前没有 fsync，仍然依赖操作系统刷盘策略。
+     */
     int ret = fprintf(fp, "%s\n", line);
     fflush(fp);
     fclose(fp);
@@ -110,18 +124,39 @@ int wal_replay(int (*replay_cb)(const char *line)) {
     char *buf = NULL;
     size_t cap = 0;
     int status = 0;
+    int total = 0;
+    int applied = 0;
+    int skipped = 0;
+    int failed = 0;
 
     while ((status = wal_readline(fp, &buf, &cap)) > 0) {
         if (buf[0] == '\0') {
+            skipped++;
             continue;
         }
-        replay_cb(buf);
+        total++;
+        /*
+         * 单条坏记录不阻断后续回放，便于 WAL 尾部或个别损坏时尽量恢复可用数据。
+         * 调用方通过正返回值感知存在跳过记录。
+         */
+        if (replay_cb(buf) == 0) {
+            applied++;
+        } else {
+            failed++;
+            kvs_log_warn("wal", "WAL 回放跳过坏记录 %d: %s", total, buf);
+        }
     }
 
     free(buf);
     fclose(fp);
 
-    return (status < 0) ? -3 : 0;
+    kvs_log_info("wal", "WAL 回放统计: total=%d applied=%d skipped_empty=%d failed=%d",
+                 total, applied, skipped, failed);
+
+    if (status < 0) {
+        return -3;
+    }
+    return failed > 0 ? 1 : 0;
 }
 
 void wal_close(void) {

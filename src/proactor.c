@@ -6,13 +6,20 @@
 #include <netinet/in.h>
 #include <string.h>
 #include <unistd.h>
-#include <ctype.h>
 #include <stdlib.h>
 #include <errno.h>
 #include <arpa/inet.h>
 
 #include "server.h"
+#include "engine.h"
 #include "kvstore.h"
+#include "session.h"
+#include "error.h"
+
+/*
+ * Proactor 后端使用 io_uring 提交 accept/read/write 请求，完成事件回来后再驱动
+ * session。网络 I/O 状态和命令执行保持分层。
+ */
 
 #define EVENT_ACCEPT   	0
 #define EVENT_READ		1
@@ -43,6 +50,10 @@ static pconn_t conn_list[CONNECTION_SIZE] = {0};
 int p_init_server(unsigned short port) {	
 
 	int sockfd = socket(AF_INET, SOCK_STREAM, 0);	
+	if (sockfd < 0) {
+		kvs_log_error("proactor", "socket 失败: %s", strerror(errno));
+		return -1;
+	}
 	struct sockaddr_in serveraddr;	
 	memset(&serveraddr, 0, sizeof(struct sockaddr_in));	
 	serveraddr.sin_family = AF_INET;	
@@ -50,11 +61,16 @@ int p_init_server(unsigned short port) {
 	serveraddr.sin_port = htons(port);	
 
 	if (-1 == bind(sockfd, (struct sockaddr*)&serveraddr, sizeof(struct sockaddr))) {		
-		perror("bind");		
+		kvs_log_error("proactor", "bind 失败: %s", strerror(errno));
+		close(sockfd);
 		return -1;	
 	}	
 
-	listen(sockfd, 10);
+	if (listen(sockfd, 10) < 0) {
+		kvs_log_error("proactor", "listen 失败: %s", strerror(errno));
+		close(sockfd);
+		return -1;
+	}
 	
 	return sockfd;
 }
@@ -74,6 +90,9 @@ int set_event_recv(struct io_uring *ring, int sockfd,
 		.event = EVENT_READ,
 	};
 	
+	/*
+	 * user_data 中只保存 fd 和事件类型，CQE 返回时再定位连接状态。
+	 */
 	io_uring_prep_recv(sqe, sockfd, buf, len, flags);
 	memcpy(&sqe->user_data, &accept_info, sizeof(struct conn_info));
 	return 0;
@@ -119,28 +138,6 @@ int set_event_accept(struct io_uring *ring, int sockfd, struct sockaddr *addr,
 
 static msg_handler kvs_handler;
 
-typedef struct sync_ctx_s {
-	int fd;
-	int failed;
-} sync_ctx_t;
-
-static int is_number_str(const char *s) {
-	if (!s || !*s) return 0;
-	while (*s) {
-		if (!isdigit((unsigned char)*s)) return 0;
-		s++;
-	}
-	return 1;
-}
-
-static int is_length_cmd(const char *cmd) {
-	if (!cmd) return 0;
-	return strcmp(cmd, "SET") == 0 || strcmp(cmd, "RSET") == 0 ||
-		   strcmp(cmd, "HSET") == 0 || strcmp(cmd, "SSET") == 0 ||
-		   strcmp(cmd, "MOD") == 0 || strcmp(cmd, "RMOD") == 0 ||
-		   strcmp(cmd, "HMOD") == 0 || strcmp(cmd, "SMOD") == 0;
-}
-
 static int send_all(int fd, const char *buf, size_t len) {
 	size_t sent = 0;
 
@@ -161,71 +158,35 @@ static int send_all(int fd, const char *buf, size_t len) {
 	return 0;
 }
 
-static int sync_slave_cb(const char *cmd, const char *key, const char *value, void *ud) {
-	sync_ctx_t *ctx = (sync_ctx_t *)ud;
-	size_t vlen = 0;
-	int header_len = 0;
-	char header[256];
-
-	if (!ctx || ctx->failed || !cmd || !key || !value) {
-		return -1;
-	}
-
-	vlen = strlen(value);
-	header_len = snprintf(header, sizeof(header), "%s %s %zu\r\n", cmd, key, vlen);
-	if (header_len <= 0 || (size_t)header_len >= sizeof(header)) {
-		ctx->failed = 1;
-		return -1;
-	}
-
-	if (send_all(ctx->fd, header, (size_t)header_len) != 0) {
-		ctx->failed = 1;
-		return -1;
-	}
-	if (vlen > 0 && send_all(ctx->fd, value, vlen) != 0) {
-		ctx->failed = 1;
-		return -1;
-	}
-	if (send_all(ctx->fd, "\r\n", 2) != 0) {
-		ctx->failed = 1;
-		return -1;
-	}
-
-	return 0;
-}
-
 static int sync_slave_full(int slavefd) {
-	sync_ctx_t ctx;
+	int dupfd = -1;
+	FILE *fp = NULL;
+	int ret = -1;
 
-	ctx.fd = slavefd;
-	ctx.failed = 0;
-
+	/*
+	 * 全量同步先清空 slave，再发送所有 engine dump。增量复制由成功写命令触发。
+	 */
 	if (send_all(slavefd, "RESETALL\r\n", 10) != 0) {
 		return -1;
 	}
 
-	if (kvs_foreach(sync_slave_cb, &ctx) != 0) {
+	dupfd = dup(slavefd);
+	if (dupfd < 0) {
 		return -1;
 	}
 
-	return ctx.failed ? -1 : 0;
-}
+	fp = fdopen(dupfd, "w");
+	if (!fp) {
+		close(dupfd);
+		return -1;
+	}
 
-static int is_write_cmd(const char *buf, int len) {
-	if (len < 3) return 0;
-	if (!memcmp(buf, "SET", 3)) return 1;
-	if (!memcmp(buf, "DEL", 3)) return 1;
-	if (!memcmp(buf, "MOD", 3)) return 1;
-	if (!memcmp(buf, "RSET", 4)) return 1;
-	if (!memcmp(buf, "RDEL", 4)) return 1;
-	if (!memcmp(buf, "RMOD", 4)) return 1;
-	if (!memcmp(buf, "HSET", 4)) return 1;
-	if (!memcmp(buf, "HDEL", 4)) return 1;
-	if (!memcmp(buf, "HMOD", 4)) return 1;
-	if (!memcmp(buf, "SSET", 4)) return 1;
-	if (!memcmp(buf, "SDEL", 4)) return 1;
-	if (!memcmp(buf, "SMOD", 4)) return 1;
-	return 0;
+	if (kvs_engine_dump_all(fp) == 0 && fflush(fp) == 0) {
+		ret = 0;
+	}
+
+	fclose(fp);
+	return ret;
 }
 
 static int replicate_to_slave_buf(const char *data, int len, int add_newline) {
@@ -237,8 +198,12 @@ static int replicate_to_slave_buf(const char *data, int len, int add_newline) {
 	int need = len + extra;
 
 	if (need <= 0) return -1;
+	/*
+	 * io_uring 的写请求不能重复提交同一连接的未决写，因此用 write_pending
+	 * 表示当前 wbuffer 是否已经有发送请求在队列中。
+	 */
 	if (c->wlength + need >= BUFFER_LENGTH) {
-		printf("[MASTER] slave buffer overflow, disconnecting slave\n");
+		kvs_log_warn("proactor", "slave 缓冲区已满，断开 slave");
 		close(g_slave_fd);
 		g_slave_fd = -1;
 		return -1;
@@ -256,26 +221,28 @@ static int replicate_to_slave_buf(const char *data, int len, int add_newline) {
 }
 
 static int proactor_kvs_request(pconn_t *c) {
-	int offset = 0;
-	int resp_len = 0;
 	int send_response = 1;
+	kvs_session_t session;
 
 	if (server_role == ROLE_SLAVE && c->type == CONN_SLAVE) {
 		send_response = 0;
 	}
 
 	if (server_role == ROLE_MASTER && c->type == CONN_CLIENT) {
+		/*
+		 * slave 握手成功后，连接从普通客户端切换为复制连接，并立刻做全量同步。
+		 */
 		if (c->rlength >= 12 && memcmp(c->rbuffer, "I am slave\r\n", 12) == 0) {
 			c->type = CONN_SLAVE;
 			g_slave_fd = c->fd;
-			printf("[MASTER] slave registered fd=%d\n", c->fd);
+			kvs_log_info("proactor", "master 已注册 slave fd=%d", c->fd);
 			const char *pong = "I am master\r\n";
 			if (send_all(c->fd, pong, strlen(pong)) != 0) {
 				g_slave_fd = -1;
 				return -1;
 			}
 			if (sync_slave_full(c->fd) != 0) {
-				printf("[MASTER] full sync failed for slave fd=%d\n", c->fd);
+				kvs_log_error("proactor", "full sync 失败，slave fd=%d", c->fd);
 				g_slave_fd = -1;
 				return -1;
 			}
@@ -300,131 +267,17 @@ static int proactor_kvs_request(pconn_t *c) {
 		}
 	}
 
-	while (offset < c->rlength) {
-		while (offset < c->rlength && (c->rbuffer[offset] == '\n' || c->rbuffer[offset] == '\r')) {
-			offset++;
-		}
-		if (offset >= c->rlength) break;
+	session.rbuffer = c->rbuffer;
+	session.rlength = &c->rlength;
+	session.wbuffer = c->wbuffer;
+	session.wlength = &c->wlength;
+	session.send_response = send_response;
+	session.replicate_writes = (server_role == ROLE_MASTER && c->type == CONN_CLIENT);
+	session.source = send_response ? REQUEST_FROM_CLIENT : REQUEST_FROM_REPLICATION;
+	session.handler = kvs_handler;
+	session.replicate = replicate_to_slave_buf;
 
-		char *nl = memchr(c->rbuffer + offset, '\n', c->rlength - offset);
-		if (!nl) break;
-
-		int header_len = (int)(nl - (c->rbuffer + offset));
-		if (header_len > 0 && c->rbuffer[offset + header_len - 1] == '\r') {
-			header_len--;
-		}
-		if (header_len <= 0) {
-			offset = (int)(nl - c->rbuffer) + 1;
-			continue;
-		}
-
-		char header[BUFFER_LENGTH];
-		if (header_len >= BUFFER_LENGTH) header_len = BUFFER_LENGTH - 1;
-		memcpy(header, c->rbuffer + offset, header_len);
-		header[header_len] = '\0';
-
-		if (!send_response && strcmp(header, "RESETALL") == 0) {
-			if (kvs_reset_all_state() != 0) {
-				return -1;
-			}
-			offset = (int)(nl - c->rbuffer) + 1;
-			continue;
-		}
-
-		char header_copy[BUFFER_LENGTH];
-		memcpy(header_copy, header, header_len + 1);
-		char *cmd = strtok(header_copy, " ");
-		char *key = strtok(NULL, " ");
-		char *len_str = strtok(NULL, " ");
-		char *extra = strtok(NULL, " ");
-
-		if (cmd && key && len_str && !extra && is_number_str(len_str) && is_length_cmd(cmd)) {
-			int vlen = atoi(len_str);
-			int value_start = (int)(nl - c->rbuffer) + 1;
-			if (value_start + vlen > c->rlength) {
-				break;
-			}
-
-			if (server_role == ROLE_MASTER && c->type == CONN_CLIENT && is_write_cmd(header, header_len)) {
-				int raw_len = value_start + vlen - offset;
-				replicate_to_slave_buf(c->rbuffer + offset, raw_len, 0);
-			}
-
-			char *value = (char *)malloc((size_t)vlen + 1);
-			if (!value) return -1;
-			memcpy(value, c->rbuffer + value_start, (size_t)vlen);
-			value[vlen] = '\0';
-
-			if (send_response) {
-				char local_resp[BUFFER_LENGTH] = {0};
-				int one_len = kvs_protocol_len(cmd, key, value, vlen, local_resp);
-				if (one_len > 0) {
-					if (resp_len > 0 && resp_len + 1 < BUFFER_LENGTH) {
-						c->wbuffer[resp_len++] = '|';
-					}
-					int copy_len = one_len;
-					if (resp_len + copy_len >= BUFFER_LENGTH) {
-						copy_len = BUFFER_LENGTH - resp_len - 1;
-					}
-					if (copy_len > 0) {
-						memcpy(c->wbuffer + resp_len, local_resp, copy_len);
-						resp_len += copy_len;
-						c->wbuffer[resp_len] = '\0';
-					}
-				}
-			} else {
-				char local_resp[BUFFER_LENGTH] = {0};
-				kvs_protocol_len(cmd, key, value, vlen, local_resp);
-			}
-			free(value);
-
-			offset = value_start + vlen;
-			while (offset < c->rlength && (c->rbuffer[offset] == '\n' || c->rbuffer[offset] == '\r')) {
-				offset++;
-			}
-			continue;
-		}
-
-		if (server_role == ROLE_MASTER && c->type == CONN_CLIENT && is_write_cmd(header, header_len)) {
-			int raw_len = (int)(nl - (c->rbuffer + offset)) + 1;
-			replicate_to_slave_buf(c->rbuffer + offset, raw_len, 0);
-		}
-
-		if (send_response) {
-			char local_resp[BUFFER_LENGTH] = {0};
-			int one_len = kvs_handler(header, header_len, local_resp);
-			if (one_len > 0) {
-				if (resp_len > 0 && resp_len + 1 < BUFFER_LENGTH) {
-					c->wbuffer[resp_len++] = '|';
-				}
-				int copy_len = one_len;
-				if (resp_len + copy_len >= BUFFER_LENGTH) {
-					copy_len = BUFFER_LENGTH - resp_len - 1;
-				}
-				if (copy_len > 0) {
-					memcpy(c->wbuffer + resp_len, local_resp, copy_len);
-					resp_len += copy_len;
-					c->wbuffer[resp_len] = '\0';
-				}
-			}
-		} else {
-			char local_resp[BUFFER_LENGTH] = {0};
-			kvs_handler(header, header_len, local_resp);
-		}
-
-		offset = (int)(nl - c->rbuffer) + 1;
-	}
-
-	if (offset > 0) {
-		int remain = c->rlength - offset;
-		if (remain > 0) {
-			memmove(c->rbuffer, c->rbuffer + offset, remain);
-		}
-		c->rlength = remain;
-	}
-
-	c->wlength = resp_len;
-	return resp_len;
+	return kvs_session_process(&session);
 }
 
 
@@ -435,7 +288,7 @@ static int p_start_slave(const char *master_ip, unsigned short master_port) {
 	struct sockaddr_in addr;
 
 	if (masterfd < 0) {
-		perror("slave socket");
+		kvs_log_error("proactor", "slave socket 失败: %s", strerror(errno));
 		return -1;
 	}
 
@@ -443,12 +296,12 @@ static int p_start_slave(const char *master_ip, unsigned short master_port) {
 	addr.sin_family = AF_INET;
 	addr.sin_port = htons(master_port);
 	if (inet_pton(AF_INET, master_ip, &addr.sin_addr) <= 0) {
-		perror("inet_pton");
+		kvs_log_error("proactor", "inet_pton 失败: %s", strerror(errno));
 		close(masterfd);
 		return -1;
 	}
 	if (connect(masterfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-		perror("slave connect");
+		kvs_log_error("proactor", "slave connect 失败: %s", strerror(errno));
 		close(masterfd);
 		return -1;
 	}
@@ -494,6 +347,9 @@ static int proactor_loop(struct io_uring *ring, int sockfd, int with_accept) {
 
 			if (result.event == EVENT_ACCEPT) {
 				int connfd = entries->res;
+				/*
+				 * accept 完成后立即补一个新的 accept，保持监听 socket 持续接收连接。
+				 */
 				set_event_accept(ring, sockfd, (struct sockaddr*)&clientaddr, &len, 0);
 
 				if (connfd >= 0 && connfd < CONNECTION_SIZE) {
@@ -513,13 +369,13 @@ static int proactor_loop(struct io_uring *ring, int sockfd, int with_accept) {
 			if (result.event == EVENT_READ) {
 				if (ret <= 0 || !c) {
 					if (server_role == ROLE_SLAVE && c && c->type == CONN_SLAVE) {
-						printf("[SLAVE] master disconnected, exiting\n");
+						kvs_log_error("proactor", "master 已断开，slave 退出");
 						close(result.fd);
 						return -1;
 					}
 					if (server_role == ROLE_MASTER && result.fd == g_slave_fd) {
 						g_slave_fd = -1;
-						printf("[MASTER] slave disconnected\n");
+						kvs_log_warn("proactor", "slave 已断开");
 					}
 					if (result.fd >= 0) {
 						close(result.fd);
@@ -527,6 +383,10 @@ static int proactor_loop(struct io_uring *ring, int sockfd, int with_accept) {
 					continue;
 				}
 
+				/*
+				 * read 完成后先让 session 消费完整命令；如果还有半包则继续从
+				 * 当前 rlength 之后提交下一次 recv。
+				 */
 				c->rlength += ret;
 				if (proactor_kvs_request(c) < 0) {
 					if (server_role == ROLE_MASTER && result.fd == g_slave_fd) {
@@ -551,7 +411,7 @@ static int proactor_loop(struct io_uring *ring, int sockfd, int with_accept) {
 				if (ret < 0 || !c) {
 					if (server_role == ROLE_MASTER && result.fd == g_slave_fd) {
 						g_slave_fd = -1;
-						printf("[MASTER] slave disconnected\n");
+						kvs_log_warn("proactor", "slave 已断开");
 					}
 					if (result.fd >= 0) {
 						close(result.fd);
@@ -559,6 +419,9 @@ static int proactor_loop(struct io_uring *ring, int sockfd, int with_accept) {
 					continue;
 				}
 				if (ret < c->wlength) {
+					/*
+					 * 短写时移动剩余数据并再次提交 send，直到 wbuffer 清空。
+					 */
 					memmove(c->wbuffer, c->wbuffer + ret, c->wlength - ret);
 					c->wlength -= ret;
 					c->write_pending = 1;
@@ -583,10 +446,19 @@ int proactor_start_master(unsigned short port, msg_handler handler) {
 	int sockfd = p_init_server(port);
 	struct io_uring_params params;
 	struct io_uring ring;
+	int ret = 0;
+
+	if (sockfd < 0) {
+		return -1;
+	}
 
 	kvs_handler = handler;
 	memset(&params, 0, sizeof(params));
-	io_uring_queue_init_params(ENTRIES_LENGTH, &ring, &params);
+	ret = io_uring_queue_init_params(ENTRIES_LENGTH, &ring, &params);
+	if (ret < 0) {
+		kvs_log_error("proactor", "io_uring 初始化失败: %s", strerror(-ret));
+		return -1;
+	}
 	g_ring = &ring;
 
 	return proactor_loop(&ring, sockfd, 1);
@@ -596,10 +468,15 @@ int proactor_start_slave(const char *master_ip, unsigned short master_port, msg_
 	int masterfd = 0;
 	struct io_uring_params params;
 	struct io_uring ring;
+	int ret = 0;
 
 	kvs_handler = handler;
 	memset(&params, 0, sizeof(params));
-	io_uring_queue_init_params(ENTRIES_LENGTH, &ring, &params);
+	ret = io_uring_queue_init_params(ENTRIES_LENGTH, &ring, &params);
+	if (ret < 0) {
+		kvs_log_error("proactor", "io_uring 初始化失败: %s", strerror(-ret));
+		return -1;
+	}
 	g_ring = &ring;
 
 	masterfd = p_start_slave(master_ip, master_port);

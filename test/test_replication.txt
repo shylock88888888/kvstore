@@ -1,0 +1,44 @@
+# 复制测试
+
+这是当前单 Master-Slave 异步复制路径的冒烟测试。
+
+## 启动 Master
+
+终端 1：
+
+```bash
+cd data
+rm -f wal.log snapshot.db runtime.log
+../bin/kvstore 2000 master hash
+```
+
+## 启动 Slave
+
+终端 2：
+
+```bash
+mkdir -p /tmp/kvstore-slave-data
+cd /tmp/kvstore-slave-data
+/path/to/kvstore-finish/bin/kvstore 127.0.0.1 2000 slave hash
+```
+
+## 写入 Master
+
+终端 3：
+
+```bash
+cd /path/to/kvstore-finish
+bin/testcase 127.0.0.1 2000 raw "SET repl_key repl_value"
+bin/testcase 127.0.0.1 2000 raw "HSET repl_hkey repl_hvalue"
+bin/testcase 127.0.0.1 2000 raw "RSET repl_rkey repl_rvalue"
+bin/testcase 127.0.0.1 2000 raw "SSET repl_skey repl_svalue"
+```
+
+## 预期结果
+
+- master 保持运行；
+- slave 保持运行；
+- 两边终端没有复制错误；
+- 写命令会从 master 转发到 slave。
+
+如果测试环境里 slave 也暴露可读客户端入口，可以额外查询 slave。否则这里主要是复制链路冒烟测试。

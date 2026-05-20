@@ -1,0 +1,49 @@
+# 旧前缀兼容命令测试
+
+旧前缀命令会强制访问指定 engine，不受启动时默认 engine 影响。
+
+可以用任意默认 engine 启动服务：
+
+```bash
+cd data
+rm -f wal.log snapshot.db runtime.log
+../bin/kvstore 2000 master array
+```
+
+## Array 前缀
+
+```bash
+bin/testcase 127.0.0.1 2000 raw "ASET akey avalue" $'OK\r\n'
+bin/testcase 127.0.0.1 2000 raw "AGET akey" $'avalue\r\n'
+```
+
+## Hash 前缀
+
+```bash
+bin/testcase 127.0.0.1 2000 raw "HSET hkey hvalue" $'OK\r\n'
+bin/testcase 127.0.0.1 2000 raw "HGET hkey" $'hvalue\r\n'
+```
+
+## RBTree 前缀
+
+```bash
+bin/testcase 127.0.0.1 2000 raw "RSET rkey rvalue" $'OK\r\n'
+bin/testcase 127.0.0.1 2000 raw "RGET rkey" $'rvalue\r\n'
+```
+
+## SkipList 前缀
+
+```bash
+bin/testcase 127.0.0.1 2000 raw "SSET skey svalue" $'OK\r\n'
+bin/testcase 127.0.0.1 2000 raw "SGET skey" $'svalue\r\n'
+```
+
+## 独立数据空间检查
+
+默认 engine 为 `array` 时：
+
+```bash
+bin/testcase 127.0.0.1 2000 raw "SET same_key array_value" $'OK\r\n'
+bin/testcase 127.0.0.1 2000 raw "HGET same_key" $'NO EXIST\r\n'
+bin/testcase 127.0.0.1 2000 raw "GET same_key" $'array_value\r\n'
+```
